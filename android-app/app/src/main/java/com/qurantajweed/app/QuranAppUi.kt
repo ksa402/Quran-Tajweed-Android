@@ -776,11 +776,11 @@ private fun SurahCardRow(
                 )
             }
 
-            // Surah Title — larger and vertically centered
+            // Surah Title — centered vertically
             Text(
                 text = strings.surahTitlePrefix(strings.surahName(surah)),
                 color = PureWhite,
-                fontSize = 20.sp,
+                fontSize = 17.5.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
