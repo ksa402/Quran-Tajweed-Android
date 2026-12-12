@@ -21,8 +21,8 @@ android {
         applicationId "com.qurantajweed.app"
         minSdk 26
         targetSdk 36
-        versionCode 38
-        versionName "2.10.12"
+        versionCode 39
+        versionName "2.10.13"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // Google Play (AAB) builds hide the external donation link (Play payments policy); GitHub APKs keep it.
