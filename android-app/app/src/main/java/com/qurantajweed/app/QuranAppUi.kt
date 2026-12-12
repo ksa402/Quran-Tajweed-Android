@@ -776,47 +776,16 @@ private fun SurahCardRow(
                 )
             }
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                // Title (Full column width, never squished)
-                Text(
-                    text = strings.surahTitlePrefix(strings.surahName(surah)),
-                    color = PureWhite,
-                    fontSize = 17.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                // Subtitle Row: Meccan/Medinan Badge + Ayahs count + Page range
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (surah.isMeccan) GoldAccent.copy(alpha = 0.16f) else EmeraldAccent.copy(alpha = 0.16f),
-                        border = androidx.compose.foundation.BorderStroke(
-                            0.5.dp,
-                            if (surah.isMeccan) GoldAccent.copy(alpha = 0.40f) else EmeraldAccent.copy(alpha = 0.40f)
-                        )
-                    ) {
-                        Text(
-                            text = if (surah.isMeccan) strings.meccanLabel else strings.medinanLabel,
-                            color = if (surah.isMeccan) GoldAccent else EmeraldAccent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
-                    }
-
-                }
-            }
+            // Surah Title — larger and vertically centered
+            Text(
+                text = strings.surahTitlePrefix(strings.surahName(surah)),
+                color = PureWhite,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
         }
 
         // Calligraphic Surah Name Icon + Page Pill
