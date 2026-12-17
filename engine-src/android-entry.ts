@@ -1,5 +1,6 @@
 import { createEngine, loadReferenceIndex } from "./tilawa-core/index.js";
-import { MODEL_REGISTRY } from "./tilawa-core/registry.js";
+import { createWordVerifier } from "./tilawa-core/runtime/word-verifier.js";
+import { pronunciationPolicy } from "./pronunciation-policy.js";
 import { BUNDLED_PHRASES } from "./tilawa-core/tilawa.js";
 import type { InferenceBackend, LoadedModel, StateSpec, Tensor } from "./tilawa-core/runtime/model.js";
 import type { TilawaSession } from "./tilawa-core/session.js";
@@ -13,6 +14,9 @@ declare global {
       getRefChunk(index: number): string;
       resetInferenceStates(stateSpecsJson: string): string;
       runStep(xB64: string, dimsJson: string): string;
+      /** Catalog entry (models/models.json) of the model Kotlin loaded, plus `verifierReady`. */
+      getModelSpec(): string;
+      runVerifier(fbankB64: string, dimsJson: string): string;
       onEngineEvent(eventJson: string): void;
       onHostReady(): void;
       onSessionReady(): void;
@@ -63,10 +67,13 @@ let unsubscribe: (() => void) | null = null;
 let initPromise: Promise<void> | null = null;
 let activeStateSpecs: StateSpec[] = [];
 let referenceIndex: ReferenceIndex | null = null;
+/** The model (and verifier) `engine` was made for; it is rebuilt when the app switches version. */
+let engineKey = "";
+let hasVerifier = false;
 
 /** Engine events go to the app through the recitation guard (see recitation-guard.ts). */
 function subscribeGuarded(s: TilawaSession, surah: number | null): () => void {
-  const guard = new RecitationGuard(referenceIndex!.words, { surah });
+  const guard = new RecitationGuard(referenceIndex!.words, { surah, phonemes: referenceIndex!.phonemes });
   return s.subscribe((ev) => {
     let out;
     try {
@@ -117,55 +124,70 @@ function createNativeOrtBackend(stateSpecs: StateSpec[]): InferenceBackend {
   };
 }
 
+function parseOutputs(json: string): Record<string, Tensor> {
+  const parsed = JSON.parse(json) as { error?: string; outputs?: Record<string, { type: string; dims: number[]; b64: string }> };
+  if (parsed.error) throw new Error(parsed.error);
+  const out: Record<string, Tensor> = {};
+  for (const [k, v] of Object.entries(parsed.outputs || {})) out[k] = decodeTensor(v);
+  return out;
+}
+
+/** The word verifier runs in Kotlin too. A failed run means "nothing found", never a stopped session. */
+const verifierBackend: InferenceBackend = {
+  name: "onnxruntime-android",
+  async run(feeds) {
+    try {
+      const x = feeds.fbank;
+      const bytes = new Uint8Array(x.data.buffer, x.data.byteOffset, x.data.byteLength);
+      return parseOutputs(window.AndroidTilawa!.runVerifier(bytesToBase64(bytes), JSON.stringify(Array.from(x.dims))));
+    } catch (err) {
+      console.error("Word verifier", err);
+      return {};
+    }
+  },
+  async release() {},
+};
+
 const TilawaHost = {
-  async init(tierName: "full" | "lite" = "full"): Promise<void> {
-    if (engine) return;
-    if (initPromise) return initPromise;
+  async init(): Promise<void> {
+    if (initPromise) await initPromise.catch(() => {});
     initPromise = (async () => {
       const bridge = window.AndroidTilawa;
       if (!bridge) throw new Error("AndroidTilawa bridge unavailable");
-      const tier = MODEL_REGISTRY.tiers.find((t) => t.tier === tierName) ?? MODEL_REGISTRY.tiers[0];
-      if (!tier) throw new Error(`Unknown tier: ${tierName}`);
+      const spec = JSON.parse(bridge.getModelSpec());
+      const key = `${spec.modelId}@${spec.version}+${spec.verifierReady ? spec.verifier.id : ""}`;
+      if (engine && key === engineKey) return;
 
-      const chunkCount = bridge.getRefChunkCount();
-      if (chunkCount <= 0) throw new Error("Failed to read ref-v3.json chunks");
-      const parts: string[] = [];
-      for (let i = 0; i < chunkCount; i++) {
-        parts.push(bridge.getRefChunk(i));
+      if (!referenceIndex) {
+        const chunkCount = bridge.getRefChunkCount();
+        if (chunkCount <= 0) throw new Error("Failed to read ref-v3.json chunks");
+        const parts: string[] = [];
+        for (let i = 0; i < chunkCount; i++) parts.push(bridge.getRefChunk(i));
+        referenceIndex = loadReferenceIndex(JSON.parse(parts.join("")));
       }
-      const refAsset = JSON.parse(parts.join(""));
-      const reference = loadReferenceIndex(refAsset);
-      referenceIndex = reference;
 
-      activeStateSpecs = tier.manifest.states;
+      activeStateSpecs = spec.manifest.states;
+      hasVerifier = Boolean(spec.verifierReady);
       const model: LoadedModel = {
-        manifest: tier.manifest,
+        manifest: spec.manifest,
         backend: createNativeOrtBackend(activeStateSpecs),
-        supported: tier.supported,
+        supported: spec.supported,
+        ...(hasVerifier && { wordVerifier: createWordVerifier({ ...spec.verifier, base: "" }, verifierBackend) }),
       };
-
       engine = createEngine({
-        reference,
+        reference: referenceIndex,
         phrases: BUNDLED_PHRASES,
         model,
-        info: {
-          modelRelease: tier.version,
-          modelSha256: tier.sha256,
-          tier: tier.tier,
-          backend: "onnxruntime-android",
-        },
+        info: { modelRelease: spec.version, modelSha256: spec.sha256, tier: "full", backend: "onnxruntime-android" },
       });
-    })().catch((err) => {
-      initPromise = null;
-      window.AndroidTilawa?.onHostError(String(err));
-      throw err;
-    });
+      engineKey = key;
+    })();
     return initPromise;
   },
 
-  async startSurah(surah: number, fromAyah: number, toAyah: number, fastConfirm: boolean = true): Promise<void> {
+  async startSurah(surah: number, fromAyah: number, toAyah: number, checkLetters: boolean = false): Promise<void> {
     try {
-      await this.init("full");
+      await this.init();
       await this.stopSession();
       if (!engine) return;
 
@@ -177,9 +199,10 @@ const TilawaHost = {
       session = engine.startMemorization(
         { surah, fromAyah, toAyah },
         {
-          confirm: fastConfirm ? { after: "next-word" } : { after: "delay", ms: 1200 },
+          confirm: { after: "next-word" },
           minConfidence: 0.3,
           countSelfCorrections: false,
+          ...(checkLetters && hasVerifier && { pronunciation: pronunciationPolicy }),
         }
       );
       unsubscribe = subscribeGuarded(session, surah);
@@ -189,9 +212,9 @@ const TilawaHost = {
     }
   },
 
-  async startFree(): Promise<void> {
+  async startFree(checkLetters: boolean = false): Promise<void> {
     try {
-      await this.init("full");
+      await this.init();
       await this.stopSession();
       if (!engine) return;
 
@@ -204,6 +227,7 @@ const TilawaHost = {
         confirm: { after: "next-word" },
         minConfidence: 0.3,
         countSelfCorrections: false,
+        ...(checkLetters && hasVerifier && { pronunciation: pronunciationPolicy }),
       });
       unsubscribe = subscribeGuarded(session, null);
       window.AndroidTilawa?.onSessionReady();

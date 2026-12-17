@@ -2,15 +2,16 @@ import type { HeadFrames } from "./multihead.js";
 
 /**
  * Speaker-rate-normalized duration ratios from the 20 ms `timing_log_probs` and `gem` heads. A site is measured only
- * once `rightContext` frames past its end have landed, never at the causal edge, and its duration is divided by the
- * speaker's running median short-vowel duration: a madd of ratio ~2 is two harakat for this reciter at this pace.
+ * once `rightContext` frames past its end have landed, never at the causal edge. A shadda's duration is divided by the
+ * speaker's running median short vowel; a madd's by their running median madd tabii, so a madd of ratio ~1 is held as
+ * long as this reciter holds a natural madd at this pace.
  */
 export interface DurationConfig {
   /** 20 ms frames of evidence past a site's end before it is measured. Default 10 (200 ms). */
   rightContext?: number;
   /** Most recent short vowels the median runs over. Default 64. */
   window?: number;
-  /** Short vowels measured before any ratio is reported. Default 5. */
+  /** Short vowels (for a shadda) or madd tabii (for a madd) measured before any ratio is reported. Default 5. */
   minVowels?: number;
 }
 
@@ -27,16 +28,25 @@ export interface DurationSite {
   to: number;
   /** `ref-v3` aux madd class (`aux_schema.madd`), for madd sites. */
   maddClass?: number;
+  /** Earliest 20 ms frame that may hold this consonant before a late CTC spike (previous phone's end), for `gem` sites. */
+  searchFrom?: number;
+  /** Word-initial cross-word idgham whose preceding word was not connected as written: skipped across a pause. */
+  disconnectedIdgham?: boolean;
 }
 
 export interface DurationRatio extends DurationSite {
-  /** Expected occupied 20 ms frames: the timing head's probability mass on the token over the range. */
+  /** Measured 20 ms frames: onset to the next phone's onset for a madd; the spoken span (or the timing head's mass on the token) otherwise. */
   frames: number;
-  /** `frames` over the running median short-vowel frames at measuring time. */
+  /** `frames` over the running median at measuring time: madd tabii frames for a madd, short-vowel frames otherwise. */
   ratio: number;
-  /** Mean P(geminated) over the range, for `gem` sites with the head present. */
+  /** Peak P(geminated) over the consonant's active span (or mean without `speechState`), for `gem` sites with the head present. */
   gemProb?: number;
 }
+
+/** Minimum 20 ms timing-head probability on `token` to walk backward from a late CTC spike into a held geminate. */
+const GEM_TIMING_MIN = 0.15;
+/** Contiguous 20 ms silence frames (`P(silence) >= 0.6`, 160 ms) marking a pause that cancels cross-word idgham. */
+const IDGHAM_PAUSE_FRAMES = 8;
 
 /** Running median over the latest `window` values. */
 export class RunningMedian {
@@ -69,16 +79,41 @@ export function occupancy(heads: HeadFrames, token: number, from: number, to: nu
   return n;
 }
 
+/**
+ * Spoken 20 ms span inside `[from, to)` using `speech_state`: counts frames from `from` until `to` or a silence run
+ * of 2+ consecutive frames (`P(silence) >= 0.6`). Real CTC timing heads emit 1-2 frame spikes regardless of how long a
+ * vowel is held, so measuring spoken inter-onset span gives true harakat ratios without counting trailing pauses.
+ */
+export function spokenSpan(heads: HeadFrames, from: number, to: number, silenceThreshold = 0.6): number | null {
+  let spoken = 0;
+  let silentRun = 0;
+  for (let f = from; f < to; f++) {
+    const ss = heads.speechStateAt(f);
+    if (!ss) return null;
+    if (ss[0] >= silenceThreshold) {
+      silentRun++;
+      if (silentRun >= 2) break;
+    } else {
+      if (silentRun === 1) spoken++;
+      silentRun = 0;
+      spoken++;
+    }
+  }
+  return spoken;
+}
+
 export class DelayedDurations {
   private readonly pending = new Map<string, DurationSite>();
   private readonly done = new Set<string>();
   private readonly rate: RunningMedian;
+  private readonly tabii: RunningMedian;
   private readonly results: DurationRatio[] = [];
   private readonly rightContext: number;
   private readonly minVowels: number;
 
   constructor(private readonly heads: HeadFrames, cfg: DurationConfig = {}) {
     this.rate = new RunningMedian(cfg.window ?? 64);
+    this.tabii = new RunningMedian(cfg.window ?? 64);
     this.rightContext = cfg.rightContext ?? 10;
     this.minVowels = cfg.minVowels ?? 5;
   }
@@ -103,22 +138,58 @@ export class DelayedDurations {
     for (const [key, s] of ready) {
       this.pending.delete(key);
       this.done.add(key);
-      const frames = occupancy(this.heads, s.token, s.from, s.to);
-      if (frames === null) continue;
+      // A madd runs from its onset to the next phone's: `speech_state` reads a steadily held vowel as silence, and the
+      // timing head spikes once however long the vowel is held.
+      const frames = s.kind === "madd" ? s.to - s.from
+        : this.heads.hasSpeechState ? spokenSpan(this.heads, s.from, s.to) : occupancy(this.heads, s.token, s.from, s.to);
+      if (frames === null || frames <= 0) continue;
       if (s.kind === "short") {
         this.rate.push(frames);
         continue;
       }
-      const median = this.median;
+      const unit = s.kind === "madd" ? this.tabii : this.rate;
+      const median = unit.count >= this.minVowels ? unit.median() : null;
+      if (s.kind === "madd" && s.maddClass === 1) this.tabii.push(frames);
       if (median === null) continue;
       const r: DurationRatio = { ...s, frames, ratio: frames / median };
       if (s.kind === "gem") {
-        let n = 0, sum = 0;
-        for (let f = s.from; f < s.to; f++) {
-          const g = this.heads.gemAt(f);
-          if (g !== null) (n++, (sum += g));
+        // Streaming CTC spikes near the release of a held consonant (often on a chunk boundary after a held nasal),
+        // after `gem` has already fallen. Walk back through contiguous timing-head frames owned by this token.
+        let gemFrom = s.from;
+        if (s.searchFrom !== undefined && s.searchFrom < s.from) {
+          for (let f = s.from - 1; f >= s.searchFrom; f--) {
+            const row = this.heads.timingRow(f);
+            if (!row || Math.exp(row[s.token]) < GEM_TIMING_MIN) break;
+            gemFrom = f;
+          }
         }
-        if (n) r.gemProb = sum / n;
+        if (s.disconnectedIdgham && this.heads.hasSpeechState && s.searchFrom !== undefined) {
+          let silentRun = 0;
+          let paused = false;
+          for (let f = s.searchFrom; f < gemFrom; f++) {
+            const ss = this.heads.speechStateAt(f);
+            silentRun = ss && ss[0] >= 0.6 ? silentRun + 1 : 0;
+            if (silentRun >= IDGHAM_PAUSE_FRAMES) {
+              paused = true;
+              break;
+            }
+          }
+          if (paused) continue;
+        }
+        let n = 0, sum = 0, peak = 0;
+        for (let f = gemFrom; f < s.to; f++) {
+          if (f > s.from) {
+            const ss = this.heads.speechStateAt(f);
+            if (ss && ss[0] >= 0.6 && n > 0) break;
+          }
+          const g = this.heads.gemAt(f);
+          if (g !== null) {
+            n++;
+            sum += g;
+            if (g > peak) peak = g;
+          }
+        }
+        if (n) r.gemProb = this.heads.hasSpeechState ? peak : sum / n;
       }
       out.push(r);
       this.results.push(r);

@@ -1,0 +1,2 @@
+- Voice tracking runs Tilawa v3 with the v5 word verifier (letters and vowels)
+- The voice model updates itself on Wi-Fi; an older version can be picked in Settings

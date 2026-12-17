@@ -2270,7 +2270,7 @@ fun ContinuousReaderScreen(
                         )
                         Text(
                             text = when {
-                                hasVoiceError -> tilawaState.engineError ?: ""
+                                hasVoiceError -> strings.voiceEngineFailed
                                 tilawaState.isDownloadingModel -> strings.voiceModelDownloading((tilawaState.downloadProgress * 100).toInt())
                                 else -> strings.voiceInitializing
                             },
@@ -3345,6 +3345,8 @@ fun SettingsDialog(
                                     fontWeight = FontWeight.Bold
                                 )
 
+                                val wantedModel = tilawaState.models.firstOrNull { it.id == tilawaState.selectedModel } ?: tilawaState.models.firstOrNull()
+                                val shownModel = tilawaState.installedModel ?: wantedModel
                                 // 1. Offline Local Model Status & Download Card (clearly explains offline recitation tracking)
                                 Column(
                                     modifier = Modifier
@@ -3360,7 +3362,7 @@ fun SettingsDialog(
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = strings.voiceModelTitle,
+                                        text = shownModel?.let { strings.voiceModelTitle(listOfNotNull(it.name, it.verifierName?.removePrefix("Tilawa ")).joinToString(" + "), it.sizeMb) } ?: "",
                                         color = PureWhite,
                                         fontSize = 13.5.sp,
                                         lineHeight = 18.sp,
@@ -3468,11 +3470,47 @@ fun SettingsDialog(
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text(
-                                                text = strings.voiceModelDownloadBtn,
+                                                text = strings.voiceModelDownloadBtn(wantedModel?.sizeMb ?: 65),
                                                 color = EmeraldAccent,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+
+                                    if (tilawaState.isUpdatingModel) {
+                                        Text(
+                                            text = strings.voiceModelUpdating((tilawaState.downloadProgress * 100).toInt().coerceIn(0, 100)),
+                                            color = EmeraldAccent, fontSize = 11.5.sp, lineHeight = 16.sp
+                                        )
+                                        LinearProgressIndicator(
+                                            progress = { tilawaState.downloadProgress.coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
+                                            color = EmeraldAccent, trackColor = CardBorder
+                                        )
+                                    }
+
+                                    // Version: automatic (newest) or one the reader picks
+                                    if (tilawaState.models.isNotEmpty()) {
+                                        Text(text = strings.voiceModelVersionTitle, color = PureWhite, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(text = strings.voiceModelVersionDesc, color = SubtleText, fontSize = 11.sp, lineHeight = 15.sp)
+                                        val versions = listOf(TilawaCatalog.AUTO to strings.voiceModelAuto(tilawaState.models.first().name)) +
+                                            tilawaState.models.map { it.id to "${it.name} • ${it.sizeMb} MB" }
+                                        versions.forEach { (id, label) ->
+                                            val on = tilawaState.selectedModel == id
+                                            Text(
+                                                text = label,
+                                                color = if (on) EmeraldAccent else PureWhite,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(pillShape)
+                                                    .background(if (on) EmeraldAccent.copy(alpha = 0.18f) else PillBackground)
+                                                    .border(1.dp, if (on) EmeraldAccent else PillBorder, pillShape)
+                                                    .clickable { if (!on) tilawaEngine.selectModel(id) }
+                                                    .padding(horizontal = 12.dp, vertical = 9.dp)
                                             )
                                         }
                                     }

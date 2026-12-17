@@ -233,6 +233,7 @@ class MainActivity : ComponentActivity() {
         cloudSync = CloudSync(applicationContext, repo)
         UiPrefs.init(repo)
         AppUpdater.check(applicationContext)
+        tilawaEngine.checkPronunciation = repo.isVoiceMistakesEnabled()
         UiPrefs.onBackgroundEnabled = { requestNotificationPermissionIfNeeded(); syncKeepAliveService() }
         VoiceKeepAliveService.onStopRequested = { runOnUiThread { tilawaEngine.stopListening() } }
         startBackgroundWatchdog()
@@ -551,6 +552,7 @@ class MainActivity : ComponentActivity() {
                             onVoiceMistakesEnabledChange = { enabled ->
                                 voiceMistakesEnabled = enabled
                                 repo.saveVoiceMistakesEnabled(enabled)
+                                tilawaEngine.checkPronunciation = enabled
                             },
                             voiceHighlightOpacity = voiceHighlightOpacity,
                             onVoiceHighlightOpacityChange = { newOpacity ->
@@ -671,6 +673,7 @@ class MainActivity : ComponentActivity() {
         applyFullScreen()
         updateCameraCutoutPadding()
         if (::cloudSync.isInitialized) cloudSync.onForeground()
+        if (::tilawaEngine.isInitialized) tilawaEngine.checkForNewModel()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

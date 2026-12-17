@@ -45,6 +45,9 @@ android {
         }
     }
 
+    // The list of Tilawa voice models (models/models.json) is packed into the app and refreshed at run time.
+    sourceSets { main { assets.srcDirs += rootProject.file("../models") } }
+
     signingConfigs {
         release {
             if (keystorePropsFile.exists()) {

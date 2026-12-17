@@ -111,13 +111,18 @@ data class AppStrings(
     val voiceFollowDesc: String,
     val voiceMistakesTitle: String,
     val voiceMistakesDesc: String,
-    val voiceModelTitle: String,
+    val voiceModelTitle: (String, Int) -> String,
+    val voiceModelVersionTitle: String,
+    val voiceModelVersionDesc: String,
+    val voiceModelAuto: (String) -> String,
+    val voiceModelUpdating: (Int) -> String,
+    val voiceEngineFailed: String,
     val voiceModelOfflineDesc: String,
     val voiceModelReady: String,
     val voiceModelRequiredHint: String,
     val voiceNoInternetError: String,
     val voiceDownloadFailedError: String,
-    val voiceModelDownloadBtn: String,
+    val voiceModelDownloadBtn: (Int) -> String,
     val voiceModelDownloading: (Int) -> String,
     val voiceModelCancelBtn: String,
     val voiceModelDeleteBtn: String,
@@ -388,13 +393,18 @@ val ArabicStrings = AppStrings(
     voiceFollowDesc = "ينزل المصحف تلقائياً مع قراءتك كلمة بكلمة بناءً على صوتك فقط",
     voiceMistakesTitle = "تنبيهات أخطاء القراءة والتجاوز",
     voiceMistakesDesc = "إظهار تنبيه عند الخطأ في كلمة أو تجاوز كلمة أو آية",
-    voiceModelTitle = "نموذج تتبع القراءة بدون اتصال (Tilawa v2 • 65 MB)",
+    voiceModelTitle = { name, mb -> "نموذج تتبع القراءة بدون اتصال ($name • $mb MB)" },
+    voiceModelVersionTitle = "إصدار النموذج",
+    voiceModelVersionDesc = "تلقائي: ينزل آخر إصدار من تلاوة لحاله عند توفره (عبر الواي فاي). ويمكنك اختيار إصدار أقدم متى شئت.",
+    voiceModelAuto = { name -> "تلقائي ($name)" },
+    voiceModelUpdating = { pct -> "جاري تنزيل الإصدار المختار... ${QuranRepository.toArabicDigits(pct)}% (الحالي يبقى شغالًا)" },
+    voiceEngineFailed = "تعذّر تشغيل المتابعة بالصوت. حاول مرة أخرى.",
     voiceModelOfflineDesc = "يُحمَّل لمرة واحدة فقط، وبعدها يعمل محلياً بالكامل لتتبع قراءتك وتمرير المصحف بدون إنترنت.",
     voiceModelReady = "محمّل وجاهز — يعمل محلياً بالكامل بدون اتصال بالإنترنت ✓",
     voiceModelRequiredHint = "قم بتحميل النموذج المحلي أولاً لتفعيل التتبع بالصوت تلقائياً",
     voiceNoInternetError = "لا يوجد اتصال بالإنترنت. يرجى الاتصال بالإنترنت لتحميل النموذج لمرة واحدة فقط.",
     voiceDownloadFailedError = "تعذّر تحميل النموذج. يرجى المحاولة مرة أخرى.",
-    voiceModelDownloadBtn = "تحميل النموذج المحلي (65 MB)",
+    voiceModelDownloadBtn = { mb -> "تحميل النموذج المحلي ($mb MB)" },
     voiceModelDownloading = { pct -> "جاري التحميل... ${QuranRepository.toArabicDigits(pct)}%" },
     voiceModelCancelBtn = "إلغاء",
     voiceModelDeleteBtn = "حذف",
@@ -404,14 +414,15 @@ val ArabicStrings = AppStrings(
     voiceListening = "يستمع لتلاوتك...",
     voiceTrackingAyah = { ayah -> "متابعة الآية ${QuranRepository.toArabicDigits(ayah)}" },
     voiceMicPermissionRequired = "يلزم السماح باستخدام الميكروفون لمتابعة التلاوة بالصوت",
-    voiceDownloadFirstToast = "جاري تحميل النموذج المحلي (65 MB) لأول مرة...",
+    voiceDownloadFirstToast = "جاري تحميل النموذج المحلي لأول مرة...",
     voiceMistakeLabel = { cls ->
         when (cls) {
             "wrong_word" -> "كلمة خاطئة"
             "omitted_word" -> "كلمة متجاوزة"
             "added_word" -> "كلمة زائدة"
             "skipped_passage" -> "تجاوز آيات"
-            else -> "تنبيه قراءة"
+            "short_vowel", "long_vowel" -> "خطأ في الحركة"
+            else -> if (cls.startsWith("consonant_")) "خطأ في نطق حرف" else "تنبيه قراءة"
         }
     },
     voiceMistakesCount = { n -> "تنبيهات: ${QuranRepository.toArabicDigits(n)}" },
@@ -638,13 +649,18 @@ val EnglishStrings = AppStrings(
     voiceFollowDesc = "Scrolls automatically with your voice word-by-word instead of fixed speed",
     voiceMistakesTitle = "Highlight Reading Mistakes",
     voiceMistakesDesc = "Alert on wrong, skipped, or extra words while reciting",
-    voiceModelTitle = "Offline Recitation Tracking Model (Tilawa v2 • 65 MB)",
+    voiceModelTitle = { name, mb -> "Offline Recitation Tracking Model ($name • $mb MB)" },
+    voiceModelVersionTitle = "Model version",
+    voiceModelVersionDesc = "Automatic: the newest Tilawa version downloads by itself when it is out (on Wi-Fi). You can pick an older version at any time.",
+    voiceModelAuto = { name -> "Automatic ($name)" },
+    voiceModelUpdating = { pct -> "Downloading the chosen version... $pct% (the current one keeps working)" },
+    voiceEngineFailed = "Voice tracking could not start. Please try again.",
     voiceModelOfflineDesc = "Downloaded once, then runs 100% offline on your device to follow your voice without internet.",
     voiceModelReady = "Downloaded & ready — works 100% offline ✓",
     voiceModelRequiredHint = "Download the offline model first to enable voice tracking",
     voiceNoInternetError = "No internet connection. Please connect once to download the offline model.",
     voiceDownloadFailedError = "Download failed. Please check your connection and try again.",
-    voiceModelDownloadBtn = "Download Offline Model (65 MB)",
+    voiceModelDownloadBtn = { mb -> "Download Offline Model ($mb MB)" },
     voiceModelDownloading = { pct -> "Downloading... $pct%" },
     voiceModelCancelBtn = "Cancel",
     voiceModelDeleteBtn = "Delete",
@@ -654,14 +670,15 @@ val EnglishStrings = AppStrings(
     voiceListening = "Listening to recitation...",
     voiceTrackingAyah = { ayah -> "Following Ayah $ayah" },
     voiceMicPermissionRequired = "Microphone permission is required for voice tracking",
-    voiceDownloadFirstToast = "Downloading local AI model (65 MB) for first use...",
+    voiceDownloadFirstToast = "Downloading local AI model for first use...",
     voiceMistakeLabel = { cls ->
         when (cls) {
             "wrong_word" -> "Wrong word"
             "omitted_word" -> "Skipped word"
             "added_word" -> "Extra word"
             "skipped_passage" -> "Skipped passage"
-            else -> "Recitation alert"
+            "short_vowel", "long_vowel" -> "Wrong vowel"
+            else -> if (cls.startsWith("consonant_")) "Wrong letter" else "Reading alert"
         }
     },
     voiceMistakesCount = { n -> "Alerts: $n" },

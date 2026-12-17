@@ -71,8 +71,11 @@ export class RecitationGuard {
   private readonly words: WordInfo[];
   /** Memorization of one surah: places in other surahs are never shown (speech that only resembles them). */
   private readonly surah: number | null;
+  /** The reference phonemes `words` index into, when given. */
+  private readonly phonemes: string | null;
 
-  constructor(words: WordInfo[], options: { surah?: number | null } = {}) {
+  constructor(words: WordInfo[], options: { surah?: number | null; phonemes?: string } = {}) {
+    this.phonemes = options.phonemes ?? null;
     this.words = words;
     this.surah = options.surah ?? null;
     let a = -1;
@@ -217,6 +220,20 @@ export class RecitationGuard {
     return [Math.min(from, to), Math.max(from, to)];
   }
 
+  /**
+   * "إنهم هم" (2:12): the word ends with the sounds the next one starts with, and the listener hears the two as one, so
+   * the first word looks cut short for every reciter. Never a mistake.
+   */
+  private mergedWithNext(ev: CheckerEvent, at: number): boolean {
+    if (ev.errorClass !== "wrong_word" || !this.phonemes || !ev.observed) return false;
+    const w = this.words[at], next = this.words[at + 1];
+    if (!next) return false;
+    const said = this.phonemes.slice(w.start, w.end);
+    if (ev.observed.length < 2 || !said.startsWith(ev.observed)) return false;
+    const rest = said.slice(ev.observed.length);
+    return rest.length >= 2 && this.phonemes.slice(next.start, next.end).startsWith(rest);
+  }
+
   private checker(ev: CheckerEvent): EngineEvent[] {
     if (this.dropped.has(ev.id)) return [];
     const t = this.tracked.get(ev.id);
@@ -233,7 +250,7 @@ export class RecitationGuard {
     if (ev.state === "resolved" || ev.state === "uncertain") return [];
     const r = this.range(ev);
     if (!r) return [];
-    if (this.surah !== null && this.words[r[0]].surah !== this.surah) {
+    if (this.mergedWithNext(ev, r[0]) || (this.surah !== null && this.words[r[0]].surah !== this.surah)) {
       this.dropped.add(ev.id);
       return [];
     }

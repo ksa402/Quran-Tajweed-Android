@@ -26,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -90,22 +92,22 @@ data class TilawaUiState(
     val lastHoldOrLossMs: Long = 0L,
     val mistakes: List<TilawaMistake> = emptyList(),
     val latestAlert: TilawaMistake? = null,
-    val engineError: String? = null
+    val engineError: String? = null,
+    /** Every Tilawa version the app can use, newest first. */
+    val models: List<TilawaModel> = emptyList(),
+    /** [TilawaCatalog.AUTO] (always the newest) or the id of the version the reader chose. */
+    val selectedModel: String = TilawaCatalog.AUTO,
+    /** The version on this device, the one that runs. */
+    val installedModel: TilawaModel? = null,
+    /** Another version is being downloaded while [installedModel] keeps working. */
+    val isUpdatingModel: Boolean = false
 )
 
 class TilawaRecitationEngine(private val appContext: Context) {
 
     companion object {
         private const val TAG = "TilawaEngine"
-        /** Where the model comes from, in order: a mirror release of this project on GitHub, then the Tilawa server. */
-        val FULL_MODEL_URLS = listOf(
-            "https://github.com/ksa402/Quran-Tajweed-Android/releases/download/model-v2-1/tilawa-v2-full-c16-l128-int8-1.onnx",
-            "https://tilawa.dev/v2/models/tilawa-v2-full-c16-l128-int8/1/model.onnx"
-        )
         private const val DOWNLOAD_ATTEMPTS_PER_URL = 4
-        const val FULL_MODEL_FILENAME = "tilawa-v2-full-c16-l128-int8-v1.onnx"
-        const val FULL_MODEL_BYTES = 67_805_289L
-        const val FULL_MODEL_SHA256 = "755f72bd74d7a1867823ad1a5849c04439454a0fbf571713a49168a01c157f8a"
         private const val HOST_ORIGIN = "https://appassets.androidplatform.net"
         private const val SAMPLE_RATE = 16000
         private const val CHUNK_SAMPLES = 2560 // 160 ms at 16 kHz for faster real-time tracking & mistake detection
@@ -114,7 +116,16 @@ class TilawaRecitationEngine(private val appContext: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _state = MutableStateFlow(TilawaUiState(isModelDownloaded = getModelFile().exists()))
+    private val catalog = TilawaCatalog(appContext)
+    private val modelPrefs = appContext.getSharedPreferences("tilawa_models", Context.MODE_PRIVATE)
+    private val selectedModelId: String get() = modelPrefs.getString("selected", TilawaCatalog.AUTO) ?: TilawaCatalog.AUTO
+
+    /** Check letters and vowels with the word verifier (follows the "mistake alerts" setting). */
+    @Volatile
+    var checkPronunciation = false
+
+    private val _state = MutableStateFlow(TilawaUiState(
+        isModelDownloaded = isModelReady(), models = catalog.models, selectedModel = selectedModelId, installedModel = installed()))
     val state: StateFlow<TilawaUiState> = _state.asStateFlow()
 
     private var downloadJob: Job? = null
@@ -122,6 +133,8 @@ class TilawaRecitationEngine(private val appContext: Context) {
 
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
+    private var verifierSession: OrtSession? = null
+    private var loadedModel: TilawaModel? = null
     private val ortLock = Any()
     private val cachedStateTensors = HashMap<String, OnnxTensor>()
     private var cachedRefText: String? = null
@@ -142,145 +155,181 @@ class TilawaRecitationEngine(private val appContext: Context) {
         }
     }
 
-    fun getModelFile(): File {
-        val dir = File(appContext.filesDir, "tilawa")
-        if (!dir.exists()) dir.mkdirs()
-        return File(dir, FULL_MODEL_FILENAME)
-    }
+    private fun modelsDir(): File = File(appContext.filesDir, "tilawa").apply { if (!exists()) mkdirs() }
+    private fun onDisk(f: TilawaFile): File = File(modelsDir(), f.name)
+    private fun has(f: TilawaFile): Boolean = onDisk(f).let { it.exists() && it.length() == f.bytes }
 
-    fun isModelReady(): Boolean = getModelFile().let { it.exists() && it.length() > 10_000_000L }
+    /** The version that should be used: the reader's choice, else the newest. */
+    private fun wanted(): TilawaModel = catalog.models.let { l -> l.firstOrNull { it.id == selectedModelId } ?: l.first() }
+
+    /** The version that can run now: the wanted one, or whatever is on the device until it has been downloaded. */
+    private fun installed(): TilawaModel? = wanted().takeIf { has(it.file) } ?: catalog.models.firstOrNull { has(it.file) }
+
+    fun isModelReady(): Boolean = installed() != null
 
     fun refreshModelStatus() {
-        _state.update { it.copy(isModelDownloaded = isModelReady()) }
+        val m = installed()
+        _state.update { it.copy(isModelDownloaded = m != null, installedModel = m, models = catalog.models, selectedModel = selectedModelId) }
     }
 
+    /** Uses [id] from now on ([TilawaCatalog.AUTO]: always the newest), downloading it if it is not on the device. */
+    fun selectModel(id: String) {
+        modelPrefs.edit().putString("selected", id).apply()
+        cancelDownload()
+        refreshModelStatus()
+        if (isModelReady()) downloadFullModel()
+    }
+
+    private var lastModelCheckMs = 0L
+
+    /**
+     * Looks for a new Tilawa version and, when the reader already uses voice tracking, downloads it quietly (Wi-Fi only)
+     * while the current one keeps working.
+     */
+    fun checkForNewModel() {
+        val now = System.currentTimeMillis()
+        if (now - lastModelCheckMs < 6 * 3600_000L) return
+        lastModelCheckMs = now
+        scope.launch {
+            catalog.refresh()
+            refreshModelStatus()
+            val w = wanted()
+            val missing = !has(w.file) || (w.verifier != null && !has(w.verifier))
+            if (isModelReady() && missing && isUnmetered()) downloadFullModel()
+        }
+    }
+
+    private fun isUnmetered(): Boolean = try {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        cm.activeNetwork != null && !cm.isActiveNetworkMetered
+    } catch (_: Exception) { false }
+
     fun downloadFullModel(onComplete: ((Boolean) -> Unit)? = null) {
-        if (_state.value.isDownloadingModel) return
-        if (isModelReady()) {
-            _state.update { it.copy(isModelDownloaded = true, downloadProgress = 1f, downloadError = null) }
+        val running = downloadJob?.isActive == true
+        if (running && _state.value.isDownloadingModel) return
+        val model = wanted()
+        val files = listOfNotNull(model.file, model.verifier).filter { !has(it) }
+        if (files.isEmpty()) {
+            removeOtherModels(model)
+            _state.update { it.copy(downloadProgress = 1f, downloadError = null, isUpdatingModel = false) }
+            refreshModelStatus()
             onComplete?.invoke(true)
             return
         }
-
-        downloadJob?.cancel()
+        val updating = isModelReady()
+        val previous = downloadJob
         downloadJob = scope.launch {
-            _state.update {
-                it.copy(isDownloadingModel = true, downloadProgress = 0f, downloadError = null)
+            previous?.cancel()
+            previous?.join()
+            _state.update { it.copy(isDownloadingModel = !updating, isUpdatingModel = updating, downloadProgress = 0f, downloadError = null) }
+            val total = files.sumOf { it.bytes }
+            var before = 0L
+            var error: Exception? = null
+            for (f in files) {
+                val e = download(f) { got -> _state.update { it.copy(downloadProgress = ((before + got).toFloat() / total).coerceIn(0f, 1f)) } }
+                // The verifier only adds letter checks: tracking works without it, and it is tried again next time.
+                if (e != null && f === model.file) { error = e; break }
+                before += f.bytes
             }
-            val target = getModelFile()
-            val partFile = File(target.parentFile, "$FULL_MODEL_FILENAME.part")
-            var lastError: Exception? = null
-            var done = false
+            if (error == null) removeOtherModels(model)
+            val errKey = error?.let { e ->
+                val noNet = e is UnknownHostException || e is ConnectException || e is NoRouteToHostException ||
+                    e is SocketTimeoutException || e is SocketException
+                if (noNet) "NO_INTERNET" else (e.message ?: "DOWNLOAD_FAILED")
+            }
+            _state.update { it.copy(isDownloadingModel = false, isUpdatingModel = false, downloadProgress = if (error == null) 1f else 0f, downloadError = errKey) }
+            refreshModelStatus()
+            mainHandler.post { onComplete?.invoke(error == null) }
+        }
+    }
 
-            // Try each source in turn; inside one source, keep what was already downloaded and resume after a break.
-            outer@ for (url in FULL_MODEL_URLS) {
-                for (attempt in 1..DOWNLOAD_ATTEMPTS_PER_URL) {
-                    if (!isActive) break@outer
-                    var conn: HttpURLConnection? = null
-                    try {
-                        val have = if (partFile.exists()) partFile.length() else 0L
-                        if (have > FULL_MODEL_BYTES) partFile.delete()
-                        val resumeFrom = if (partFile.exists()) partFile.length() else 0L
-                        conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                            connectTimeout = 20_000
-                            readTimeout = 30_000
-                            instanceFollowRedirects = true
-                            setRequestProperty("User-Agent", "QuranTajweedAndroid/2.0")
-                            if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
-                        }
-                        val code = conn.responseCode
-                        val append = code == 206 && resumeFrom > 0L
-                        if (code !in 200..299) {
-                            if (code == 416) partFile.delete()
-                            throw IllegalStateException("HTTP $code")
-                        }
-                        if (!append && partFile.exists()) partFile.delete() // the server ignored Range: start over
-                        var downloaded = if (append) resumeFrom else 0L
-                        conn.inputStream.use { input ->
-                            FileOutputStream(partFile, append).use { output ->
-                                val buffer = ByteArray(64 * 1024)
-                                while (isActive) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                    downloaded += read
-                                    val fraction = (downloaded.toFloat() / FULL_MODEL_BYTES.toFloat()).coerceIn(0f, 1f)
-                                    _state.update { it.copy(downloadProgress = fraction) }
-                                }
-                            }
-                        }
-                        if (!isActive) break@outer
-                        if (partFile.length() < FULL_MODEL_BYTES) throw java.io.IOException("Connection closed early")
-
-                        // Verify the whole file (also covers a resumed one).
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        partFile.inputStream().use { input ->
-                            val buf = ByteArray(256 * 1024)
+    /** Downloads one file: each source in turn, resuming after a break, checked against its SHA-256. Null when done. */
+    private suspend fun download(f: TilawaFile, onProgress: (Long) -> Unit): Exception? {
+        val target = onDisk(f)
+        val part = File(target.parentFile, "${f.name}.part")
+        var last: Exception? = null
+        for (url in f.urls) for (attempt in 1..DOWNLOAD_ATTEMPTS_PER_URL) {
+            currentCoroutineContext().ensureActive()
+            var conn: HttpURLConnection? = null
+            try {
+                if (part.length() > f.bytes) part.delete()
+                val from = part.length()
+                if (from < f.bytes) {
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 20_000
+                        readTimeout = 30_000
+                        setRequestProperty("User-Agent", "QuranTajweedAndroid/2.0")
+                        if (from > 0L) setRequestProperty("Range", "bytes=$from-")
+                    }
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        if (code == 416) part.delete()
+                        throw IllegalStateException("HTTP $code")
+                    }
+                    val append = code == 206 && from > 0L // else the server ignored Range: start over
+                    var got = if (append) from else 0L
+                    conn.inputStream.use { input ->
+                        FileOutputStream(part, append).use { output ->
+                            val buffer = ByteArray(64 * 1024)
                             while (true) {
-                                val n = input.read(buf)
+                                currentCoroutineContext().ensureActive()
+                                val n = input.read(buffer)
                                 if (n == -1) break
-                                digest.update(buf, 0, n)
+                                output.write(buffer, 0, n)
+                                got += n
+                                onProgress(got)
                             }
                         }
-                        val sha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
-                        if (!sha256Hex.equals(FULL_MODEL_SHA256, ignoreCase = true)) {
-                            partFile.delete()
-                            throw IllegalStateException("SHA-256 checksum mismatch")
-                        }
-                        if (target.exists()) target.delete()
-                        if (!partFile.renameTo(target)) {
-                            partFile.copyTo(target, overwrite = true)
-                            partFile.delete()
-                        }
-                        done = true
-                        break@outer
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Model download from $url failed (attempt $attempt)", e)
-                        lastError = e
-                        if (e.message == "SHA-256 checksum mismatch") break // this source is bad: next one
-                        delay(1500L * attempt)
-                    } finally {
-                        conn?.disconnect()
                     }
                 }
-            }
-
-            if (done) {
-                _state.update {
-                    it.copy(isModelDownloaded = true, isDownloadingModel = false, downloadProgress = 1f, downloadError = null)
+                if (part.length() < f.bytes) throw java.io.IOException("Connection closed early")
+                val digest = MessageDigest.getInstance("SHA-256")
+                part.inputStream().use { input ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) { val n = input.read(buf); if (n == -1) break; digest.update(buf, 0, n) }
                 }
-                mainHandler.post { onComplete?.invoke(true) }
-            } else if (!isActive) {
-                partFile.delete()
-                _state.update { it.copy(isDownloadingModel = false, downloadProgress = 0f) }
-                mainHandler.post { onComplete?.invoke(false) }
-            } else {
-                val e = lastError
-                val isNoNet = e is UnknownHostException || e is ConnectException || e is NoRouteToHostException ||
-                    e is SocketTimeoutException || e is SocketException
-                val errKey = if (isNoNet) "NO_INTERNET" else (e?.message ?: "DOWNLOAD_FAILED")
-                _state.update { it.copy(isDownloadingModel = false, downloadProgress = 0f, downloadError = errKey) }
-                mainHandler.post { onComplete?.invoke(false) }
+                if (!digest.digest().joinToString("") { "%02x".format(it) }.equals(f.sha256, ignoreCase = true)) {
+                    part.delete()
+                    last = IllegalStateException("SHA-256 checksum mismatch")
+                    break // this source is bad: next one
+                }
+                target.delete()
+                if (!part.renameTo(target)) { part.copyTo(target, overwrite = true); part.delete() }
+                return null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Download from $url failed (attempt $attempt)", e)
+                last = e
+                delay(1500L * attempt)
+            } finally {
+                conn?.disconnect()
             }
         }
+        return last ?: IllegalStateException("DOWNLOAD_FAILED")
+    }
+
+    /** Only one version is kept on the device. A version in use right now is already in memory. */
+    private fun removeOtherModels(keep: TilawaModel) {
+        val names = listOfNotNull(keep.file.name, keep.verifier?.name)
+        modelsDir().listFiles()?.forEach { if ((it.name.endsWith(".onnx") || it.name.endsWith(".part")) && it.name !in names) it.delete() }
     }
 
     fun cancelDownload() {
         downloadJob?.cancel()
         downloadJob = null
-        _state.update { it.copy(isDownloadingModel = false, downloadProgress = 0f) }
+        _state.update { it.copy(isDownloadingModel = false, isUpdatingModel = false, downloadProgress = 0f) }
     }
 
     fun deleteModel() {
+        cancelDownload()
         stopListening()
         synchronized(ortLock) {
-            try { ortSession?.close() } catch (_: Exception) {}
-            ortSession = null
+            closeSessions()
         }
-        getModelFile().delete()
-        _state.update {
-            it.copy(isModelDownloaded = false, downloadProgress = 0f, downloadError = null)
-        }
+        modelsDir().listFiles()?.forEach { if (it.name.endsWith(".onnx") || it.name.endsWith(".part")) it.delete() }
+        _state.update { it.copy(downloadProgress = 0f, downloadError = null) }
+        refreshModelStatus()
     }
 
     fun dismissLatestAlert() {
@@ -315,7 +364,7 @@ class TilawaRecitationEngine(private val appContext: Context) {
                 ensureOrtSessionLoaded()
                 mainHandler.post {
                     ensureWebViewAndRun {
-                        val js = "window.TilawaHost.startSurah($surahId, $fromAyah, $toAyah, true)"
+                        val js = "window.TilawaHost.startSurah($surahId, $fromAyah, $toAyah, $checkPronunciation)"
                         webView?.evaluateJavascript(js, null)
                     }
                 }
@@ -359,7 +408,7 @@ class TilawaRecitationEngine(private val appContext: Context) {
                 ensureOrtSessionLoaded()
                 mainHandler.post {
                     ensureWebViewAndRun {
-                        webView?.evaluateJavascript("window.TilawaHost.startFree()", null)
+                        webView?.evaluateJavascript("window.TilawaHost.startFree($checkPronunciation)", null)
                     }
                 }
             } catch (e: Exception) {
@@ -409,21 +458,39 @@ class TilawaRecitationEngine(private val appContext: Context) {
         }
         clearNativeStateTensors()
         synchronized(ortLock) {
-            try { ortSession?.close() } catch (_: Exception) {}
-            ortSession = null
+            closeSessions()
         }
         scope.cancel()
     }
 
+    private fun closeSessions() {
+        try { ortSession?.close() } catch (_: Exception) {}
+        try { verifierSession?.close() } catch (_: Exception) {}
+        ortSession = null
+        verifierSession = null
+        loadedModel = null
+    }
+
     private fun ensureOrtSessionLoaded() {
         synchronized(ortLock) {
-            if (ortSession != null) return
+            val model = installed() ?: throw IllegalStateException("Model not downloaded")
             val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
-            val opts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+            if (ortSession == null || loadedModel?.id != model.id) {
+                clearNativeStateTensors()
+                closeSessions()
+                val opts = OrtSession.SessionOptions().apply {
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+                }
+                ortSession = env.createSession(onDisk(model.file).absolutePath, opts)
+                loadedModel = model
             }
-            ortSession = env.createSession(getModelFile().absolutePath, opts)
+            val v = model.verifier
+            if (checkPronunciation && verifierSession == null && v != null && has(v)) {
+                verifierSession = try {
+                    env.createSession(onDisk(v).absolutePath, OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) })
+                } catch (e: Exception) { Log.w(TAG, "Word verifier not loaded", e); null }
+            }
         }
     }
 
@@ -627,6 +694,51 @@ class TilawaRecitationEngine(private val appContext: Context) {
                 cachedRefText = null
             }
             return chunk
+        }
+
+        /** Catalog entry of the loaded model (manifest, verifier); `verifierReady` tells whether the verifier can run. */
+        @JavascriptInterface
+        fun getModelSpec(): String = synchronized(ortLock) {
+            val m = loadedModel ?: return@synchronized ""
+            JSONObject(m.spec.toString()).put("verifierReady", verifierSession != null).toString()
+        }
+
+        /** Runs the word verifier on one word's features. */
+        @JavascriptInterface
+        fun runVerifier(fbankB64: String, dimsJson: String): String = synchronized(ortLock) {
+            val session = verifierSession
+            val env = ortEnv
+            if (session == null || env == null) return@synchronized JSONObject().put("error", "Verifier not loaded").toString()
+            try {
+                val d = JSONArray(dimsJson)
+                val dims = LongArray(d.length()) { d.getLong(it) }
+                val raw = Base64.decode(fbankB64, Base64.DEFAULT)
+                val bb = ByteBuffer.allocateDirect(raw.size).order(ByteOrder.LITTLE_ENDIAN)
+                bb.put(raw)
+                bb.rewind()
+                OnnxTensor.createTensor(env, bb.asFloatBuffer(), dims).use { x ->
+                    OnnxTensor.createTensor(env, longArrayOf(dims[1])).use { len ->
+                        session.run(mapOf("fbank" to x, "lengths" to len)).use { res ->
+                            val outs = JSONObject()
+                            for (e in res) (e.value as? OnnxTensor)?.let { outs.put(e.key, encodeTensor(it)) }
+                            JSONObject().put("outputs", outs).toString()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Verifier error", e)
+                JSONObject().put("error", e.message ?: "Verifier failed").toString()
+            }
+        }
+
+        private fun encodeTensor(t: OnnxTensor): JSONObject {
+            val bb = t.byteBuffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            bb.rewind()
+            val bytes = ByteArray(bb.remaining()).also { bb.get(it) }
+            val dims = JSONArray()
+            for (x in t.info.shape) dims.put(x)
+            return JSONObject().put("type", if (t.info.type.name.contains("INT64", true)) "int64" else "float32")
+                .put("dims", dims).put("b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
         }
 
         @JavascriptInterface

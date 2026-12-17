@@ -1,7 +1,9 @@
-name: Back up Tilawa releases
+name: Back up and adopt Tilawa releases
 
 # Every day, copies each new Tilawa model release (github.com/yazinsai/tilawa) and a snapshot of the engine source
 # into releases of this repository, so the project keeps working even if upstream removes or changes them.
+# A copied model that this engine can run and that passes a check on real recitations (engine-src/tools) becomes the
+# default for the app and the website through models/models.json; otherwise an issue is opened and nothing changes.
 # The copies are pre-releases, so they never become the "latest" release the app updates itself from.
 on:
   schedule:
@@ -14,6 +16,7 @@ on:
 permissions:
   contents: write
   issues: write
+  actions: write
 
 concurrency:
   group: mirror-tilawa
@@ -27,6 +30,12 @@ jobs:
       GH_REPO: ${{ github.repository }}
       UPSTREAM: yazinsai/tilawa
     steps:
+      - name: Keep the daily schedule on (GitHub stops it after 60 quiet days)
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/mirror-tilawa.yml/enable" || true
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Copy new model releases
         run: |
           set -euo pipefail
@@ -49,7 +58,40 @@ jobs:
             gh release delete "$mine" --yes >/dev/null 2>&1 || true
             gh release create "$mine" $files --draft --prerelease --latest=false --title "Backup: Tilawa $tag" --notes-file notes.md
             gh release edit "$mine" --draft=false --prerelease --latest=false
-            gh issue create --title "Tilawa $tag was backed up: check whether the app should adopt it" \
-              --body "A new Tilawa model release was copied to [$mine](https://github.com/$GH_REPO/releases/tag/$mine). Adopting a new model family needs a matching engine update and a test, so it is not switched on automatically." || true
             cd ..
           done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Adopt backed-up models this engine can run
+        run: |
+          set -euo pipefail
+          cd engine-src
+          ready=
+          # Oldest first, so the newest one that passes ends up as the default.
+          for tag in $(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | .tag_name | select(test("^tilawa-backup-models-v[0-9.]+$")) | ltrimstr("tilawa-backup-")] | .[]' | sort -V); do
+            id="${tag#models-}"
+            if jq -e --arg id "$id" '(.models | any(.id == $id)) or (.skipped // [] | index($id) != null)' ../models/models.json >/dev/null; then continue; fi
+            if [ -z "$ready" ]; then npm ci; sudo apt-get install -y -qq ffmpeg >/dev/null; ready=1; fi
+            rm -rf dl && mkdir dl
+            gh release download "tilawa-backup-$tag" --dir dl
+            code=0
+            npx tsx tools/update-catalog.ts "$tag" dl > check.log 2>&1 || code=$?
+            cat check.log
+            if [ "$code" = 3 ]; then
+              jq -c --arg id "$id" '.skipped = ((.skipped // []) + [$id])' ../models/models.json > m.json && mv m.json ../models/models.json
+              gh issue create --title "Tilawa $id is backed up but was not adopted" \
+                --body "$(printf 'The app and the website keep the current version. Reason:\n\n```\n%s\n```\n' "$(tail -20 check.log)")"
+            elif [ "$code" != 0 ]; then
+              echo "::error::The check itself failed for $tag; it is tried again tomorrow."; exit 1
+            fi
+          done
+          cd ..
+          if ! git diff --quiet models/models.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Tilawa models: update the list" models/models.json
+            git push
+          fi

@@ -19,3 +19,10 @@ npm install
 npm run sim      # scenario report
 npm run build    # writes the asset
 ```
+
+The vendored engine is `@tilawa/core` 2.5.1. Checks on real recitations (needs ffmpeg):
+
+```
+npx tsx tools/check-model.ts entry.json model.onnx verifier.onnx   # one entry of models/models.json
+npx tsx tools/update-catalog.ts models-v4 <folder>                 # add a backed-up release as the default
+```

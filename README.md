@@ -2,10 +2,10 @@
 
 <a href="https://rookieenough.github.io/Orion-Data/app/?id=quran-tajweed-android"><img src="https://raw.githubusercontent.com/RookieEnough/Orion-Store/main/assets/orion-badge.png" alt="Get it on Orion Store" height="56"></a>
 
-> **100% Offline • On-Device AI Voice Tracking (Tilawa v2 Full) • FOSS (MIT) • Material 3 • 604 Madinah Mushaf Fonts • Arabic & English (RTL / LTR)**
+> **100% Offline • On-Device AI Voice Tracking (Tilawa v3 + v5) • FOSS (MIT) • Material 3 • 604 Madinah Mushaf Fonts • Arabic & English (RTL / LTR)**
 
 - **Package ID:** `com.qurantajweed.app`
-- **Version:** `2.10.12`
+- **Version:** `2.11.0`
 - **Min SDK:** Android 8.0 (API 26) • **Target SDK:** Android 16 (API 36)
 - **License:** [MIT](./LICENSE)
 - **🌐 نسخة الويب (جرّب التطبيق مباشرة من المتصفح) / Live Web Version:** **[ksa402.github.io/Quran-Tajweed-Web](https://ksa402.github.io/Quran-Tajweed-Web/)** ([المستودع / Source Repo](https://github.com/ksa402/Quran-Tajweed-Web))
@@ -24,12 +24,12 @@
 
 ## العربية
 
-تطبيق أندرويد مفتوح المصدر لقراءة القرآن الكريم برسم المصحف الشريف (خطوط مجمع الملك فهد للطباعة - 604 صفحة) مع تلوين أحكام التجويد السبعة بدقة عالية، وميزة **متابعة التلاوة والتمرير بالصوت عبر الذكاء الاصطناعي المحلي (Tilawa v2 الكامل)** — ويعمل **بالكامل بدون إنترنت**.
+تطبيق أندرويد مفتوح المصدر لقراءة القرآن الكريم برسم المصحف الشريف (خطوط مجمع الملك فهد للطباعة - 604 صفحة) مع تلوين أحكام التجويد السبعة بدقة عالية، وميزة **متابعة التلاوة والتمرير بالصوت عبر الذكاء الاصطناعي المحلي (Tilawa v3 + v5)** — ويعمل **بالكامل بدون إنترنت**.
 
 ### المميزات الرئيسية
 - **متابعة التلاوة والتمرير بالصوت (ذكاء اصطناعي محلي بدون إنترنت):**
-  - مدمج بمحرك **[Tilawa v2](https://github.com/yazinsai/tilawa) بنسخته الكاملة** (`tilawa-v2-full-c16-l128-int8`) ويعمل محلياً بالكامل عبر `ONNX Runtime Android` دون إرسال أي صوت للإنترنت.
-  - يُحمَّل النموذج (65 MB) **لمرة واحدة فقط** من الإعدادات (مع التحقق من بصمة SHA-256)، وبعدها يُفعّل التتبع بالصوت تلقائياً ويعمل بدون اتصال بالإنترنت نهائياً.
+  - مدمج بمحرك **[Tilawa](https://github.com/yazinsai/tilawa) بآخر إصداراته** (نموذج التتبع v3 الكامل ومدقّق الكلمات v5) ويعمل محلياً بالكامل عبر `ONNX Runtime Android` دون إرسال أي صوت للإنترنت.
+  - يُحمَّل النموذج (67 MB) **لمرة واحدة فقط** من الإعدادات (مع التحقق من بصمة SHA-256)، وبعدها يُفعّل التتبع بالصوت تلقائياً ويعمل بدون اتصال بالإنترنت نهائياً.
   - **تمرير تلقائي بناءً على صوتك فقط:** يتتبع قراءتك كلمة بكلمة مع تظليل خلفي زمردي للكلمة الحالية، وينزل المصحف بسلاسة مع تقدّم تلاوتك (لا يرتبط بسرعة زمنية ثابتة).
   - **الانتقال التلقائي للسورة التالية:** عند قراءة آخر كلمة من السورة ينتقل التطبيق (بعد ثانية ونصف) إلى السورة التالية ويبقى التتبع الصوتي شغالاً. مفعّل افتراضياً ويمكن إيقافه من الإعدادات.
   - **تنبيهات أخطاء القراءة والتجاوز (اختيارية — مغلقة افتراضياً):** يمكنك تفعيلها من الإعدادات للتنبيه عند الخطأ في كلمة، أو تجاوز كلمة، أو إضافة كلمة، أو تجاوز آيات مع تظليل موضع التنبيه على المصحف.
@@ -45,7 +45,7 @@
 ### التحميل والتثبيت / تجربة نسخة الويب
 - **تجربة التطبيق مباشرة عبر المتصفح (نسخة الويب الكاملة):** يمكنك استخدام وتجربة التطبيق بكامل مميزاته (بما فيها التتبع بالصوت عبر الذكاء الاصطناعي المحلي) مباشرة على موقع الويب: **[https://ksa402.github.io/Quran-Tajweed-Web/](https://ksa402.github.io/Quran-Tajweed-Web/)** (الكود المصدري: **[Quran-Tajweed-Web](https://github.com/ksa402/Quran-Tajweed-Web)**).
 - يمكنك تحميل ملف تطبيق الأندرويد من صفحة [الإصدارات (**Releases**)](../../releases/latest) أو إضافته في متاجر التطبيقات مفتوحة المصدر (مثل Obtainium / Neo Store / Orion):
-- آخر إصدار: **[صفحة الإصدارات (Releases)](../../releases/latest)** (`v2.10.12` • مضغوط ومحسن بـ R8). يوجد ملفان: `arm64-v8a` لمعظم الجوالات الحديثة، و`armeabi-v7a` للأجهزة القديمة 32 بت.
+- آخر إصدار: **[صفحة الإصدارات (Releases)](../../releases/latest)** (`v2.11.0` • مضغوط ومحسن بـ R8). يوجد ملفان: `arm64-v8a` لمعظم الجوالات الحديثة، و`armeabi-v7a` للأجهزة القديمة 32 بت.
 
 ### البناء من المصدر
 يتطلب JDK 17 أو أحدث وAndroid SDK 36.
@@ -59,12 +59,12 @@ cd android-app
 
 ## English
 
-An open-source, **100% offline** Android application (**Quran Tajweed**) for reading the Noble Quran rendered with authentic Madinah Mushaf calligraphy (604 per-page King Fahad Complex fonts), accurate **color-coded Tajweed** layers, and **on-device AI voice recitation tracking** powered by **Tilawa v2 Full**.
+An open-source, **100% offline** Android application (**Quran Tajweed**) for reading the Noble Quran rendered with authentic Madinah Mushaf calligraphy (604 per-page King Fahad Complex fonts), accurate **color-coded Tajweed** layers, and **on-device AI voice recitation tracking** powered by **Tilawa v3 + v5**.
 
 ### Key Features
 - **On-Device AI Voice Recitation Tracking (100% Offline):**
-  - Powered by the full **[Tilawa v2](https://github.com/yazinsai/tilawa)** streaming engine (`tilawa-v2-full-c16-l128-int8`) running natively via `ONNX Runtime Android` — audio never leaves your device.
-  - One-time download of the 65 MB local model in Settings (SHA-256 verified); once downloaded, voice tracking activates automatically and works **100% offline**.
+  - Powered by the latest **[Tilawa](https://github.com/yazinsai/tilawa)** models (full v3 tracker and v5 word verifier) running natively via `ONNX Runtime Android` — audio never leaves your device.
+  - One-time download of the 67 MB local model in Settings (SHA-256 verified); once downloaded, voice tracking activates automatically and works **100% offline**.
   - **Voice-Driven Auto-Scroll:** Follows your recitation word-by-word with a clean emerald word highlight and scrolls the Mushaf smoothly at your exact reading pace (not a fixed timer).
   - **Auto-advance to the next surah:** after you read the last word of a surah the app moves on to the next one (after 1.5 s) and keeps voice tracking running. ON by default; can be turned off in Settings.
   - **Optional Mistake & Skip Alerts (OFF by default):** Toggle in Settings to highlight wrong words, omitted words, added words, and skipped passages with a non-intrusive live alert banner.
@@ -80,7 +80,7 @@ An open-source, **100% offline** Android application (**Quran Tajweed**) for rea
 ### Download & Install / Try the Web Version
 - **Try directly in your browser (Full Web Edition):** You can try and use the full web version (including on-device AI voice recitation tracking) right here: **[https://ksa402.github.io/Quran-Tajweed-Web/](https://ksa402.github.io/Quran-Tajweed-Web/)** (Source repo: **[Quran-Tajweed-Web](https://github.com/ksa402/Quran-Tajweed-Web)**).
 - Download the Android APK directly from the **[Releases](../../releases/latest)** tab or add this repository URL to **Obtainium / Neo Store / Orion**:
-- Latest APK: **[Releases](../../releases/latest)** (`v2.10.12` • R8-shrunk release build). Two files: `arm64-v8a` for most modern phones, `armeabi-v7a` for old 32-bit devices.
+- Latest APK: **[Releases](../../releases/latest)** (`v2.11.0` • R8-shrunk release build). Two files: `arm64-v8a` for most modern phones, `armeabi-v7a` for old 32-bit devices.
 
 ### Build from Source
 Requires JDK 17 or newer and Android SDK 36.
@@ -121,8 +121,10 @@ The clock icon next to Settings opens the **Reading History**: the surah, verse 
 
 ## 🧠 نموذج التتبع الصوتي والترخيص / Voice model & license
 
-التطبيق والموقع يحمّلان نموذج **Tilawa v2** من نسخة منشورة في مستودعنا أولًا ([Release: model-v2-1](https://github.com/ksa402/Quran-Tajweed-Android/releases/tag/model-v2-1))، وإذا تعذّرت يرجعان إلى خادم tilawa.dev، مع التحقق من البصمة (SHA-256) دائمًا.
-The app and the website download the **Tilawa v2** model from a mirror release of this project first ([Release: model-v2-1](https://github.com/ksa402/Quran-Tajweed-Android/releases/tag/model-v2-1)) and fall back to tilawa.dev, always checking the SHA-256.
-
-- النموذج من مشروع [Tilawa](https://github.com/yazinsai/tilawa) (yazinsai). الأوزان بترخيص **CC BY 4.0** والكود MIT. النسخة غير معدّلة، والإشارة للمصدر وبياناته في `NOTICE-MODEL.txt` ضمن الإصدار.
-- The model is by the [Tilawa](https://github.com/yazinsai/tilawa) project (yazinsai): weights under **CC BY 4.0**, code MIT. The copy is unmodified; attribution and data credits are in `NOTICE-MODEL.txt` in the release.
+- **تلقائيًا على آخر إصدار:** كل يوم يأخذ هذا المستودع نسخة احتياطية من أي إصدار جديد من [Tilawa](https://github.com/yazinsai/tilawa) (انظر الإصدارات `tilawa-backup-*`)، ويختبره على تلاوات حقيقية، وإذا نجح صار الافتراضي في التطبيق والموقع دون تحديث. إذا لم يتوافق مع المحرك تُفتح مسألة (Issue) ويبقى الإصدار الحالي.
+- **اختيار إصدار أقدم:** الإعدادات ← المتابعة بالصوت ← إصدار النموذج.
+- **المدقّق v5:** عند تفعيل تنبيهات الأخطاء، يتحقق من الحروف والحركات في كل كلمة. أحكام التجويد (الغنة والقلقلة والمد…) لا يُحكم عليها لأنها تعطي تنبيهات خاطئة على القرّاء المتقنين.
+- **Always the newest version:** every day this repository backs up any new [Tilawa](https://github.com/yazinsai/tilawa) release (see the `tilawa-backup-*` releases), checks it on real recitations and, if it passes, makes it the default in the app and on the website without an app update ([`models/models.json`](./models/models.json)). If the engine cannot run it, an issue is opened and the current version stays.
+- **Older versions:** Settings → Voice tracking → Model version.
+- **v5 word verifier:** with mistake alerts on, it checks the letters and vowels of each word. Tajweed rules (ghunna, qalqalah, madd…) are not judged: they gave false alerts on well-known reciters.
+- Every download is checked against its SHA-256. v3 and v5 weights: **MIT**; v2 weights: **CC BY 4.0**; unmodified, by the [Tilawa](https://github.com/yazinsai/tilawa) project. Licence and data credits are in `LICENSE-tilawa.txt` and `NOTICE-tilawa.md` in the backup releases.

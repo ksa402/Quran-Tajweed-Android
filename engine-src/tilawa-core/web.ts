@@ -1,7 +1,10 @@
 /** `@tilawa/core/web`: onnxruntime-web (WebGPU, then WASM), Cache API storage, microphone capture. */
 import * as ort from "onnxruntime-web/all";
-import { fetchModel, memoryStorage } from "./runtime/models.js";
+import { fetchModel, fetchWordVerifier, memoryStorage } from "./runtime/models.js";
 import type { ModelStorage, TierName } from "./runtime/models.js";
+import { ortBackend } from "./runtime/ort.js";
+import type { OrtModule } from "./runtime/ort.js";
+import { createWordVerifier } from "./runtime/word-verifier.js";
 import { cacheStorage, loadWebModel as loadRuntimeWebModel } from "./runtime/web.js";
 import type { WebModelOptions } from "./runtime/web.js";
 import { MODEL_REGISTRY } from "./registry.js";
@@ -10,6 +13,7 @@ import type { WebProvider } from "./runtime/web.js";
 import { MicrophoneError, SessionEndedError } from "./errors.js";
 import { createTilawaWith, fetchReference, holding, tierKey } from "./tilawa.js";
 import type { Microphone, MicrophoneOptions, Platform, PreparedMicrophone, Tilawa, TilawaOptions } from "./tilawa.js";
+import type { TelemetryStore } from "./telemetry.js";
 import { internals } from "./session.js";
 import type { EngineEvent, TilawaSession } from "./session.js";
 import { DEFAULTS } from "./defaults.js";
@@ -17,7 +21,7 @@ import { autoWebTier } from "./web-device.js";
 
 export { cacheStorage };
 
-/** Loads a tier with onnxruntime-web and warms it up. `registry` defaults to `MODEL_REGISTRY` (v2). */
+/** Loads a tier with onnxruntime-web and warms it up. `registry` defaults to `MODEL_REGISTRY` (v3). */
 export const loadWebModel = (o: WebModelOptions = {}) => loadRuntimeWebModel({ ...o, registry: o.registry ?? MODEL_REGISTRY });
 export type { WebModelOptions, WebProvider } from "./runtime/web.js";
 export { decodeWav } from "./runtime/wav.js";
@@ -61,13 +65,55 @@ const web: Platform<WebTilawaOptions> = {
     });
     ctx.progress("warmup", 1, 1, fetched.fromCache);
     const t = fetched.tier;
+    const vSpec = o.wordVerifier === undefined ? ctx.registry.verifier : undefined;
+    if (vSpec && vSpec.inventory === model.manifest.inventory) {
+      try {
+        const vf = await fetchWordVerifier({ verifier: vSpec, storage, fetch: ctx.fetch });
+        const vBackend = await ortBackend(ort as unknown as OrtModule, vf.bytes, "onnxruntime-web", {
+          executionProviders: ["wasm"],
+          intraOpNumThreads: o.threads ?? 1,
+        });
+        model.wordVerifier = createWordVerifier(vSpec, vBackend);
+      } catch {
+        // Optional on older mirrors that do not serve the v5 word verifier yet.
+      }
+    }
     return {
       model,
-      info: { id: t.id, version: t.version, sha256: t.sha256, tier: t.tier, backend: model.backend.name, fallbacks: model.fallbacks },
+      info: {
+        id: t.id,
+        version: t.version,
+        sha256: t.sha256,
+        tier: t.tier,
+        backend: model.backend.name,
+        fallbacks: model.fallbacks,
+        ...(model.wordVerifier
+          ? { wordVerifier: { id: model.wordVerifier.spec.id, version: model.wordVerifier.spec.version, sha256: model.wordVerifier.spec.sha256 } }
+          : {}),
+      },
     };
   },
   loadReference: (o, ctx, ref) => fetchReference(ctx, o.storage ?? defaultStorage(), ref),
   listen: startMicrophone,
+  telemetry: () => ({ platform: "web", app: globalThis.location?.hostname || "web", store: localStore }),
+};
+
+/** localStorage, where the page may use it (it throws in some private modes and sandboxed frames). */
+const localStore: TelemetryStore = {
+  get(key) {
+    try {
+      return globalThis.localStorage?.getItem(key) ?? null;
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      globalThis.localStorage?.setItem(key, value);
+    } catch {
+      /* the id then lasts this page load */
+    }
+  },
 };
 
 const CONSTRAINTS: MediaStreamConstraints = {

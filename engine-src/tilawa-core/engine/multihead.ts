@@ -47,7 +47,15 @@ export interface FrameStats {
   confMin?: number;
   /** Mean local SNR, dB. */
   snr?: number;
+  /** Mean `speech_state` class probabilities over the 20 ms frames inside the span. */
+  silenceMean?: number;
+  speechMean?: number;
+  nonSpeechMean?: number;
 }
+
+/** The 20 ms heads stored as 3-class probability rows. */
+type ThreeClassHead = "speechState" | "tafkheem" | "ghunna" | "qalqalah";
+const THREE_CLASS: readonly ThreeClassHead[] = ["speechState", "tafkheem", "ghunna", "qalqalah"];
 
 /**
  * Multi-head rows accumulated across a session, by absolute frame. Each head is optional: rows a chunk did not carry
@@ -55,14 +63,16 @@ export interface FrameStats {
  */
 export class HeadFrames {
   private inter1 = new Map<number, Float64Array>();
+  private readonly inter1Chains = new Map<string, { from: number; nll: number }>();
   private snr = new Map<number, number>();
   private conf = new Map<number, number>();
   private gem = new Map<number, number>();
   private boundary = new Map<number, number>();
   private timing = new Map<number, Float64Array>();
+  private three: Record<ThreeClassHead, Map<number, Float32Array>> = { speechState: new Map(), tafkheem: new Map(), ghunna: new Map(), qalqalah: new Map() };
   private vocab = 0;
   /** Which heads the session has carried; sticky, so dropping old rows never turns a feature off. */
-  private seen = { inter1: false, conf: false, snr: false, timing: false, gem: false };
+  private seen = { inter1: false, conf: false, snr: false, timing: false, gem: false, speechState: false, articulatory: false };
   /** Latest aux (20 ms) frame + 1 seen; the right edge delayed duration checks wait on. */
   auxEnd = 0;
   end = 0;
@@ -81,6 +91,13 @@ export class HeadFrames {
   get hasTiming() {
     return this.seen.timing;
   }
+  get hasSpeechState() {
+    return this.seen.speechState;
+  }
+  /** Any of the `tafkheem`, `ghunna`, `qalqalah` heads. */
+  get hasArticulatory() {
+    return this.seen.articulatory;
+  }
   get hasAny() {
     return Object.values(this.seen).some(Boolean);
   }
@@ -94,10 +111,13 @@ export class HeadFrames {
     if (h.aux?.conf?.length) this.seen.conf = true;
     if (h.aux?.timing?.length) this.seen.timing = true;
     if (h.aux?.gem?.length) this.seen.gem = true;
+    if (h.aux?.speechState?.length) this.seen.speechState = true;
+    if (h.aux?.tafkheem?.length || h.aux?.ghunna?.length || h.aux?.qalqalah?.length) this.seen.articulatory = true;
     if (h.inter1 && h.inter1.length !== h.nFrames * V) throw new EvidenceError(`inter1 holds ${h.inter1.length} values, expected nFrames x vocab = ${h.nFrames * V}`);
     for (let t = 0; t < h.nFrames; t++) {
       const f = h.startFrame + t;
       if (h.inter1) {
+        if (this.inter1.has(f)) this.inter1Chains.clear();
         const row = new Float64Array(V);
         for (let i = 0; i < V; i++) row[i] = h.inter1[t * V + i];
         this.inter1.set(f, this.boundaryId === undefined ? row : mergeBoundaryIntoBlank(row, this.boundaryId));
@@ -117,6 +137,10 @@ export class HeadFrames {
         for (let i = 0; i < V; i++) row[i] = a.timing[t * V + i];
         this.timing.set(f, row);
       }
+      for (const k of THREE_CLASS) {
+        const v = a[k];
+        if (v && v.length >= (t + 1) * 3) this.three[k].set(f, Float32Array.of(v[3 * t], v[3 * t + 1], v[3 * t + 2]));
+      }
     }
     this.auxEnd = Math.max(this.auxEnd, a.startFrame + a.nFrames);
   }
@@ -124,7 +148,8 @@ export class HeadFrames {
   /** Forget 40 ms rows before `frame` (and their 20 ms rows). */
   dropBefore(frame: number) {
     for (const m of [this.inter1, this.snr]) for (const f of m.keys()) if (f < frame) m.delete(f);
-    for (const m of [this.conf, this.gem, this.boundary, this.timing]) for (const f of m.keys()) if (f < 2 * frame) m.delete(f);
+    for (const [k, c] of this.inter1Chains) if (c.from < frame) this.inter1Chains.delete(k);
+    for (const m of [this.conf, this.gem, this.boundary, this.timing, ...Object.values(this.three)]) for (const f of m.keys()) if (f < 2 * frame) m.delete(f);
   }
 
   /** Early-layer row with `|` merged into blank; null when absent. */
@@ -134,8 +159,14 @@ export class HeadFrames {
 
   /** CTC NLL on the early-layer head over `[from, to)`; null when any row is missing. */
   inter1Nll(labels: ArrayLike<number>, from: number, to: number): number | null {
+    const key = `${from} ${to} ${Array.prototype.join.call(labels, ",")}`;
+    const known = this.inter1Chains.get(key);
+    if (known) return known.nll;
     for (let f = from; f < to; f++) if (!this.inter1.has(f)) return null;
-    return ctcNll((f) => this.inter1.get(f)!, labels, from, to);
+    const nll = ctcNll((f) => this.inter1.get(f)!, labels, from, to);
+    if (this.inter1Chains.size >= 4096) this.inter1Chains.clear();
+    this.inter1Chains.set(key, { from, nll });
+    return nll;
   }
 
   timingRow(auxFrame: number): Float64Array | null {
@@ -148,8 +179,39 @@ export class HeadFrames {
   boundaryAt(auxFrame: number): number | null {
     return this.boundary.get(auxFrame) ?? null;
   }
+  /** `[pSilence, pSpeech, pNonSpeech]` at a 20 ms frame. */
+  speechStateAt(auxFrame: number): Float32Array | null {
+    return this.three.speechState.get(auxFrame) ?? null;
+  }
+  /** `ref-v3` `aux_schema` class probabilities at a 20 ms frame: tafkheem `[moraqaq, low_mofakham, mofakham]`. */
+  tafkheemAt(auxFrame: number): Float32Array | null {
+    return this.three.tafkheem.get(auxFrame) ?? null;
+  }
+  /** `[none, nasal, held]`. */
+  ghunnaAt(auxFrame: number): Float32Array | null {
+    return this.three.ghunna.get(auxFrame) ?? null;
+  }
+  /** `[none, sughra, kubra]`. */
+  qalqalahAt(auxFrame: number): Float32Array | null {
+    return this.three.qalqalah.get(auxFrame) ?? null;
+  }
 
-  /** `conf` and SNR over the 40 ms frames `[from, to)`; fields stay undefined where the head is absent. */
+  /**
+   * Longest run of contiguous 20 ms frames with `P(silence) >= silenceThreshold` inside the 40 ms frames
+   * `[from, to)`, in ms. A frame without a row breaks the run. Null without the `speech_state` head.
+   */
+  maxSilenceSpanMs(from: number, to: number, silenceThreshold = 0.6): number | null {
+    if (!this.seen.speechState) return null;
+    let best = 0, run = 0;
+    for (let f = 2 * from; f < 2 * to; f++) {
+      const r = this.three.speechState.get(f);
+      run = r && r[0] >= silenceThreshold ? run + 1 : 0;
+      best = Math.max(best, run);
+    }
+    return best * 20;
+  }
+
+  /** `conf`, SNR and `speech_state` over the 40 ms frames `[from, to)`; fields stay undefined where the head is absent. */
   stats(from: number, to: number): FrameStats {
     const out: FrameStats = {};
     let n = 0, sum = 0, min = Infinity;
@@ -172,12 +234,21 @@ export class HeadFrames {
       s += v;
     }
     if (m) out.snr = s / m;
+    let k = 0;
+    const ss = [0, 0, 0];
+    for (let f = 2 * from; f < 2 * to; f++) {
+      const r = this.three.speechState.get(f);
+      if (!r) continue;
+      k++;
+      for (let i = 0; i < 3; i++) ss[i] += r[i];
+    }
+    if (k) [out.silenceMean, out.speechMean, out.nonSpeechMean] = ss.map((v) => v / k);
     return out;
   }
 }
 
-type AuxKey = "timing" | "gem" | "boundary" | "conf" | "tafkheem" | "ghunna" | "qalqalah";
-const AUX_WIDTH: Record<AuxKey, "vocab" | 1 | 3> = { timing: "vocab", gem: 1, boundary: 1, conf: 1, tafkheem: 3, ghunna: 3, qalqalah: 3 };
+type AuxKey = "timing" | "gem" | "boundary" | "conf" | ThreeClassHead;
+const AUX_WIDTH: Record<AuxKey, "vocab" | 1 | 3> = { timing: "vocab", gem: 1, boundary: 1, conf: 1, speechState: 3, tafkheem: 3, ghunna: 3, qalqalah: 3 };
 
 /**
  * Contiguous multi-head rows, appended per frame and cut into chunks of whole 40 ms frames (with their two 20 ms

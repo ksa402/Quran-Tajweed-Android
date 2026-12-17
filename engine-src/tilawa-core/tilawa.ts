@@ -4,17 +4,21 @@ import type { PhraseAsset, ReferenceAsset, ReferenceAssetV3 } from "./engine/ind
 import phrasesV1 from "./engine/phrases-v1.json" with { type: "json" };
 import type { VadOptions } from "./runtime/audio.js";
 import type { LoadedModel } from "./runtime/model.js";
+import type { WordVerifier } from "./runtime/word-verifier.js";
 import { withBase } from "./runtime/registry.js";
+import { verifierKey } from "./runtime/models.js";
 import type { ModelRegistry, ModelStorage, TierName } from "./runtime/models.js";
 import { MODEL_SETS } from "./registry.js";
 import type { ModelSet } from "./registry.js";
 import { DEFAULTS, REFERENCES } from "./defaults.js";
 import type { ReferenceFile } from "./defaults.js";
-import { ModelBudgetError, ModelIntegrityError, TilawaLoadError, abortError, isAbortError } from "./errors.js";
+import { ModelBudgetError, ModelIntegrityError, SessionEndedError, TilawaLoadError, abortError, isAbortError } from "./errors.js";
 import type { LoadStage } from "./errors.js";
 import { createEngine, internals } from "./session.js";
 import type { CapabilityEvent, EngineEvent, MemorizationPassage, SessionPolicy, TilawaSession } from "./session.js";
 import { sha256Hex } from "./util.js";
+import { createTelemetry } from "./telemetry.js";
+import type { Telemetry, TelemetryDefaults, TelemetryOptions } from "./telemetry.js";
 
 export const BUNDLED_PHRASES = phrasesV1 as PhraseAsset;
 
@@ -30,12 +34,12 @@ export interface LoadProgress {
 export interface TilawaOptions {
   /** Default "auto": `full`, unless the device reports under 4 GB of memory, or is mobile without WebGPU (`lite`). */
   tier?: TierName | "auto";
-  /** Default "v2". "v1" loads the 1.0 models (`ref-v2`), with `assetBase` defaulting to `https://tilawa.dev/v1/`. */
+  /** Default "v3". "v2" loads the 2.0 models from `https://tilawa.dev/v2/`; "v1" loads the 1.0 models (`ref-v2`) from `https://tilawa.dev/v1/`. */
   models?: ModelSet;
-  /** Mirror of `https://tilawa.dev/v2/` (the default; `/v1/` with `models: "v1"`). */
+  /** Mirror of `https://tilawa.dev/v3/` (the default; `/v2/` with `models: "v2"`, `/v1/` with `models: "v1"`). */
   assetBase?: string;
   /**
-   * The reference asset for the model's inventory (`@tilawa/core/assets/ref-v3.json` for the v2 models, `ref-v2.json`
+   * The reference asset for the model's inventory (`@tilawa/core/assets/ref-v3.json` for v3 and v2 models, `ref-v2.json`
    * for v1), for offline use; otherwise fetched from `assetBase` (bundled on Node).
    */
   reference?: ReferenceAsset | ReferenceAssetV3;
@@ -43,6 +47,11 @@ export interface TilawaOptions {
   phrases?: PhraseAsset;
   /** A model you loaded yourself. The app keeps ownership: `dispose()` won't release it. */
   model?: LoadedModel;
+  /**
+   * Tilawa v5 local word verifier (`LocalWordMicroscope`, 2.2 MB) for Pronunciation Mode.
+   * Default: loaded automatically alongside v3 models when present. Pass `false` to skip, or a pre-loaded `WordVerifier`.
+   */
+  wordVerifier?: false | WordVerifier;
   /** Where model (and, on web, reference) bytes are cached. */
   storage?: ModelStorage;
   providers?: string[];
@@ -54,6 +63,11 @@ export interface TilawaOptions {
   signal?: AbortSignal;
   /** Keep every session's evidence for `session.evidence()` (bug reports, benchmarks). Default false. */
   recordEvidence?: boolean;
+  /**
+   * Anonymous usage counts and errors, sent to tilawa.dev (docs/telemetry.md): never audio, text or positions.
+   * On by default; `false` turns it off (or `TILAWA_TELEMETRY=0` on Node).
+   */
+  telemetry?: false | TelemetryOptions;
 }
 
 export interface TilawaModelInfo {
@@ -65,6 +79,8 @@ export interface TilawaModelInfo {
   backend: string;
   /** Why each earlier execution provider was skipped (web). */
   fallbacks: string[];
+  /** Active Tilawa v5 local word verifier for Pronunciation Mode, when loaded. */
+  wordVerifier?: { id: string; version: string; sha256: string } | null;
 }
 
 export interface MicrophoneOptions {
@@ -124,6 +140,8 @@ export interface Platform<O extends TilawaOptions> {
   loadModel(o: O, ctx: LoadContext): Promise<{ model: LoadedModel; info: TilawaModelInfo }>;
   loadReference(o: O, ctx: LoadContext, ref: ReferenceFile): Promise<ReferenceAsset | ReferenceAssetV3>;
   listen(session: TilawaSession, options?: MicrophoneOptions): Promise<Microphone>;
+  /** Telemetry's platform name and default app and store. */
+  telemetry?(o: O): TelemetryDefaults;
 }
 
 const passThrough = (e: unknown) =>
@@ -141,14 +159,34 @@ export function infoFor(model: LoadedModel, registry: ModelRegistry, fallbacks: 
     tier: t?.tier ?? null,
     backend: model.backend.name,
     fallbacks,
+    ...(model.wordVerifier
+      ? {
+          wordVerifier: {
+            id: model.wordVerifier.spec.id,
+            version: model.wordVerifier.spec.version,
+            sha256: model.wordVerifier.spec.sha256,
+          },
+        }
+      : {}),
   };
 }
 
 export async function createTilawaWith<O extends TilawaOptions>(platform: Platform<O>, o: O): Promise<Tilawa> {
+  const telemetry = createTelemetry(o.telemetry, () => platform.telemetry?.(o) ?? { platform: "unknown", app: "unknown" });
+  try {
+    return await load(platform, o, telemetry);
+  } catch (e) {
+    if (!isAbortError(e)) telemetry.error(e);
+    telemetry.close();
+    throw e;
+  }
+}
+
+async function load<O extends TilawaOptions>(platform: Platform<O>, o: O, telemetry: Telemetry): Promise<Tilawa> {
   const signal = o.signal;
   if (signal?.aborted) throw abortError(signal);
   const set = MODEL_SETS[o.models ?? DEFAULTS.models];
-  if (!set) throw new TypeError(`Unknown models "${o.models}": use "v2" or "v1"`);
+  if (!set) throw new TypeError(`Unknown models "${o.models}": use "v3", "v2" or "v1"`);
   const assetBase = (o.assetBase ?? set.assetBase).replace(/\/?$/, "/");
   const requested = o.tier ?? DEFAULTS.tier;
   const ctx: LoadContext = {
@@ -171,7 +209,7 @@ export async function createTilawaWith<O extends TilawaOptions>(platform: Platfo
   // and again if the loaded model has another (a Node `modelDir`).
   const loadReference = (inventory: string | undefined) =>
     o.reference ? Promise.resolve(o.reference) : stage("reference", async () => {
-      const ref = inventory === undefined ? undefined : REFERENCES[inventory];
+      const ref = inventory === undefined ? undefined : (set.references?.[inventory] ?? REFERENCES[inventory]);
       if (!ref) throw new Error(`No reference for model inventory ${inventory}`);
       return platform.loadReference(o, ctx, ref);
     });
@@ -184,12 +222,29 @@ export async function createTilawaWith<O extends TilawaOptions>(platform: Platfo
     loadReference(expected),
   ]);
   const owned = !o.model && m.status === "fulfilled" ? m.value.model : null;
+  const ownsVerifier = Boolean(owned && owned.wordVerifier && owned.wordVerifier !== o.wordVerifier);
   const fail = async (e: unknown) => {
+    if (ownsVerifier) await owned?.wordVerifier?.release().catch(() => {});
     await owned?.backend.release().catch(() => {});
     throw e;
   };
   if (m.status === "rejected") return fail(m.reason);
-  const { model, info } = m.value;
+  const { model: loadedModel, info: rawInfo } = m.value;
+  const model: LoadedModel =
+    o.wordVerifier && typeof o.wordVerifier === "object"
+      ? { ...loadedModel, wordVerifier: o.wordVerifier }
+      : loadedModel;
+  const info: TilawaModelInfo =
+    model.wordVerifier && !rawInfo.wordVerifier
+      ? {
+          ...rawInfo,
+          wordVerifier: {
+            id: model.wordVerifier.spec.id,
+            version: model.wordVerifier.spec.version,
+            sha256: model.wordVerifier.spec.sha256,
+          },
+        }
+      : rawInfo;
   const r = model.manifest.inventory === expected ? first : (await Promise.allSettled([loadReference(model.manifest.inventory)]))[0];
   if (r.status === "rejected") return fail(r.reason);
   if (signal?.aborted) return fail(abortError(signal));
@@ -212,11 +267,18 @@ export async function createTilawaWith<O extends TilawaOptions>(platform: Platfo
     return fail(new TilawaLoadError("reference", e));
   }
 
+  telemetry.model = { id: info.id, version: info.version };
   const sessions = new Set<TilawaSession>();
   let disposed = false;
   const track = (s: TilawaSession) => {
     sessions.add(s);
-    internals.get(s)!.onClose(() => sessions.delete(s));
+    telemetry.send({ type: "session_start", mode: s.mode });
+    const hooks = internals.get(s)!;
+    hooks.onFail((e) => telemetry.error(e));
+    hooks.onClose(() => {
+      sessions.delete(s);
+      telemetry.send({ type: "session_end", mode: s.mode, durationMs: Math.round(s.now()) });
+    });
     return s;
   };
   const live = () => {
@@ -225,7 +287,11 @@ export async function createTilawaWith<O extends TilawaOptions>(platform: Platfo
   return {
     startFreeRecitation: (policy) => (live(), track(engine.startFreeRecitation(policy))),
     startMemorization: (passage, policy) => (live(), track(engine.startMemorization(passage, policy))),
-    listen: (session, options) => platform.listen(session, options),
+    listen: (session, options) =>
+      platform.listen(session, options).catch((e) => {
+        if (!(e instanceof SessionEndedError)) telemetry.error(e);
+        throw e;
+      }),
     get capabilities() {
       return engine.capabilities;
     },
@@ -234,6 +300,8 @@ export async function createTilawaWith<O extends TilawaOptions>(platform: Platfo
       if (disposed) return;
       disposed = true;
       for (const s of [...sessions]) s.dispose();
+      telemetry.close();
+      if (ownsVerifier) await owned?.wordVerifier?.release().catch(() => {});
       if (owned) await owned.backend.release();
     },
   };
@@ -290,3 +358,4 @@ export function holding(key: string, bytes: Uint8Array): ModelStorage {
 }
 
 export const tierKey = (t: ModelRegistry["tiers"][number]) => `${t.id}@${t.version}/${t.manifest.file}`;
+export { verifierKey };
