@@ -204,6 +204,7 @@ const MIN_HARD = 2;
 const MIN_ADDED = 3;
 /** Local rule `extraSpeech`: mean decoder confidence of an added word that needs no further support. */
 const EXTRA_CLARITY = 0.6;
+const VOWEL_CLARITY = 0.85;
 /** A visit counts as reciting the word once it covers this share of it; less is a cut-off attempt. */
 const MIN_COVERAGE = 0.5;
 /** Matched phonemes past an error's word that make the next word's onset. */
@@ -1039,6 +1040,12 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     if (clarity(issue) < EXTRA_CLARITY) return false;
     const heard = consonantCount(heardSpan(issue));
     if (issue.cls === "added_word") return heard >= 2;
+    // The written word with another short vowel, heard clearly.
+    if (issue.cls === "wrong_word" && issue.word === issue.last && clarity(issue) >= VOWEL_CLARITY) {
+      const written = ref.slice(words[issue.word].start, words[issue.word].end), said = heardSpan(issue);
+      const differs = said.length === written.length ? [...said].filter((c, i) => c !== written[i]) : [];
+      if (differs.length === 1 && "aiu".includes(differs[0]) && [...said].every((c, i) => c === written[i] || "aiu".includes(written[i]))) return true;
+    }
     // The same, when the alignment took the added word and its neighbour for one wrong word.
     return issue.cls === "wrong_word" && heard - consonantCount(ref.slice(words[issue.word].start, words[issue.last].end)) >= 2;
   };

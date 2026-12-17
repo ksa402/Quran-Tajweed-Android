@@ -18,6 +18,10 @@ import { pronunciationPolicy } from "../pronunciation-policy.js";
 const [entryPath, modelPath, verifierPath, nArg = "20"] = process.argv.slice(2);
 const verbose = process.argv.includes("-v");
 const N = Number(nArg);
+/** Cut and join a continuous recitation (with a hesitation in every second case) instead of single-word recordings. */
+const joined = process.argv.includes("--joined");
+/** The way people try it: open a surah, read one ayah with a mistake anywhere in it, stop. */
+const single = process.argv.includes("--single");
 const part = /^--part=(\d+)\/(\d+)$/.exec(process.argv.find((a) => a.startsWith("--part=")) ?? "");
 const record = process.argv.find((a) => a.startsWith("--record="))?.slice(9);
 const entry = JSON.parse(readFileSync(entryPath, "utf8"));
@@ -52,6 +56,46 @@ async function clip(i: number): Promise<Float32Array> {
   clips.set(i, pcm);
   return pcm;
 }
+/** A word cut from Mishary Alafasy's continuous recitation, with the word times quran.com publishes. */
+const ayahAudio = new Map<string, Promise<{ pcm: Float32Array; seg: Map<number, [number, number]> }>>();
+function ayahOf(surah: number, ayah: number) {
+  const k = `${surah}_${ayah}`;
+  if (!ayahAudio.has(k)) ayahAudio.set(k, (async () => {
+    const meta = new URL(`../seg_${k}.json`, dir), mp3 = new URL(`../seg_${k}.mp3`, dir);
+    if (!existsSync(meta)) {
+      const j: any = await (await fetch(`https://api.quran.com/api/v4/recitations/7/by_ayah/${surah}:${ayah}?fields=segments`)).json();
+      const f = j.audio_files[0];
+      writeFileSync(mp3, Buffer.from(await (await fetch(f.url.startsWith("http") ? f.url : f.url.startsWith("//") ? "https:" + f.url : "https://verses.quran.com/" + f.url)).arrayBuffer()));
+      writeFileSync(meta, JSON.stringify(f.segments));
+    }
+    const b = execFileSync("ffmpeg", ["-loglevel", "error", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"], { input: readFileSync(mp3), maxBuffer: 1 << 28 });
+    const seg = new Map<number, [number, number]>();
+    for (const x of JSON.parse(readFileSync(meta, "utf8")) as number[][]) { const [w, a, e] = x.length === 4 ? x.slice(1) : x; if (!seg.has(w)) seg.set(w, [a, e]); }
+    return { pcm: Float32Array.from({ length: b.length >> 1 }, (_, n) => b.readInt16LE(n * 2) / 32768), seg };
+  })());
+  return ayahAudio.get(k)!;
+}
+/** The words in order as one recitation: neighbours in the mushaf stay joined exactly as they were recited. */
+async function recite(seq: number[], hesitateAt: number): Promise<Float32Array> {
+  const parts: Float32Array[] = [new Float32Array(6000)];
+  for (let i = 0; i < seq.length;) {
+    let j = i;
+    while (j + 1 < seq.length && seq[j + 1] === seq[j] + 1 && key(seq[j + 1]) === key(seq[i])) j++;
+    const a = words[seq[i]], b = words[seq[j]], { pcm, seg } = await ayahOf(a.surah, a.ayah);
+    const from = seg.get(a.word)?.[0], to = seg.get(b.word)?.[1];
+    if (from === undefined || to === undefined) throw new Error("no times");
+    const cut = pcm.slice(from * 16, Math.min(pcm.length, to * 16)), fade = 80;
+    for (let k = 0; k < fade && k < cut.length; k++) { cut[k] *= k / fade; cut[cut.length - 1 - k] *= k / fade; }
+    parts.push(cut);
+    if (j === hesitateAt) parts.push(new Float32Array(12800));
+    i = j + 1;
+  }
+  parts.push(new Float32Array(24000));
+  const out = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
 async function speak(seq: number[]): Promise<Float32Array> {
   const parts: Float32Array[] = [new Float32Array(4000)];
   for (const i of seq) parts.push(await clip(i), new Float32Array(320));
@@ -71,6 +115,7 @@ const ayahWords = new Map<string, number[]>();
 words.forEach((_, i) => { const k = key(i); ayahWords.has(k) ? ayahWords.get(k)!.push(i) : ayahWords.set(k, [i]); });
 const frame = (i: number): { before: number[]; ay: number[]; after: number[]; surah: number; from: number; to: number } => {
   const { surah, ayah } = words[i];
+  if (single) return { before: [], ay: ayahWords.get(key(i))!, after: [], surah, from: Math.max(1, ayah - 1), to: words.findLast((w) => w.surah === surah)!.ayah };
   const before = ayahWords.get(`${surah}:${ayah - 1}`) ?? [], after = ayahWords.get(`${surah}:${ayah + 1}`) ?? [];
   return { before: before.slice(-6), ay: ayahWords.get(key(i))!, after: after.slice(0, 6), surah, from: before.length ? ayah - 1 : ayah, to: after.length ? ayah + 1 : ayah };
 };
@@ -79,13 +124,15 @@ const make = (kind: string, i: number, put: number[], replace: boolean, note: st
   // replace: the new word instead of `i`; else after `i`
   return { kind, seq: [...seq.slice(0, replace ? k : k + 1), ...put, ...seq.slice(k + 1)], site: i, surah: f.surah, from: f.from, to: f.to, note };
 };
-const mid = (i: number) => { const a = ayahWords.get(key(i))!; const k = a.indexOf(i); return k >= 2 && k < a.length - 3 && a.length <= 22; };
+const mid = (i: number) => { const a = ayahWords.get(key(i))!; const k = a.indexOf(i); if (single) return k >= 1 && k < a.length - 1 && a.length >= 6 && a.length <= 20; return k >= 2 && k < a.length - 3 && a.length <= 22; };
 const cons = (s: string) => s.replace(/[aiuAIU~]/g, "");
 
 const cases: Case[] = [];
 const take = (kind: string, list: () => Case | null) => { let n = 0; for (let t = 0; t < 200000 && n < N; t++) { const c = list(); if (c) { cases.push(c); n++; } } };
 take("clean", () => { const i = rnd(words.length); return mid(i) ? make("clean", i, [i], true, "") : null; });
 take("added", () => { const i = rnd(words.length), j = rnd(words.length); return mid(i) && cons(ph(j)).length >= 3 && cons(ph(j)) !== cons(ph(i)) ? make("added", i, [j], false, `${ph(i)} + ${ph(j)}`) : null; });
+take("omitted", () => { const i = rnd(words.length); if (!mid(i) || cons(ph(i)).length < 2) return null; return make("omitted", i, [], true, `- ${ph(i)}`); });
+take("replaced", () => { const i = rnd(words.length), j = rnd(words.length); return mid(i) && cons(ph(i)).length >= 3 && cons(ph(j)).length >= 3 && cons(ph(j)) !== cons(ph(i)) ? make("replaced", i, [j], true, `${ph(i)} -> ${ph(j)}`) : null; });
 // similar ayahs: the same two words before and after, something else (or nothing) between
 const ctx = new Map<string, number[]>();
 for (let i = 2; i < words.length - 3; i++) if (key(i - 2) === key(i + 2)) { const k = `${ph(i - 2)} ${ph(i - 1)}`; ctx.has(k) ? ctx.get(k)!.push(i) : ctx.set(k, [i]); }
@@ -117,7 +164,7 @@ for (const [n, c] of cases.entries()) {
   if (part && n % Number(part[2]) !== Number(part[1])) continue;
   const events: any[] = [];
   let pcm: Float32Array;
-  try { pcm = raws ? readRaw(c.note) : await speak(c.seq); } catch (e) { console.log(String(e)); continue; }
+  try { pcm = raws ? readRaw(c.note) : joined ? await recite(c.seq, n % 2 ? c.seq.findIndex((w, k) => k > 0 && w !== c.seq[k - 1] + 1) : -1) : await speak(c.seq); } catch (e) { console.log(String(e)); continue; }
   const session = engine.startMemorization({ surah: c.surah, fromAyah: c.from, toAyah: c.to }, { confirm: { after: "next-word" }, minConfidence: 0.3, countSelfCorrections: false, pronunciation: pronunciationPolicy });
   const guard = new RecitationGuard(words as any, { surah: c.surah, phonemes: reference.phonemes });
   const raw = new Map<string, any>(), shown = new Map<string, any>();
@@ -129,6 +176,7 @@ for (const [n, c] of cases.entries()) {
   });
   for (let i = 0; i < pcm.length; i += 2560) await session.pushAudio(pcm.subarray(i, i + 2560), 16000);
   await session.end();
+  for (const g of guard.end() as any[]) shown.set(g.id, g);
   if (record) appendFileSync(record, JSON.stringify({ ...c, events }) + "\n");
   const near = (e: any) => Math.abs(idx(e) - c.site) <= 1;
   const s = (sum[c.kind] ??= { n: 0, engine: 0, shown: 0, elsewhere: 0 });
@@ -140,7 +188,7 @@ for (const [n, c] of cases.entries()) {
   s.elsewhere += [...shown.values()].filter((e) => !real || !near(e)).length;
   if (verbose && (real ? !hit : shown.size)) {
     const f = (e: any) => `${e.errorClass}/${e.seen ?? e.state}@${idx(e) - c.site}(${e.expected ?? ""}>${e.observed ?? ""} ${(e.confidence ?? 0).toFixed(2)})`;
-    console.log(c.kind, key(c.site), c.note, "| raw", [...raw.values()].map(f).join(" ") || "-", "| shown", [...shown.values()].map(f).join(" ") || "-");
+    console.log(c.kind, key(c.site), `word ${words[c.site].word}/${ayahWords.get(key(c.site))!.length}`, c.note, "| raw", [...raw.values()].map(f).join(" ") || "-", "| shown", [...shown.values()].map(f).join(" ") || "-");
   }
 }
 console.table(Object.fromEntries(Object.entries(sum).map(([k, s]) => [k, { cases: s.n, "engine found": s.engine, "marked in app": s.shown, "marks elsewhere": s.elsewhere }])));

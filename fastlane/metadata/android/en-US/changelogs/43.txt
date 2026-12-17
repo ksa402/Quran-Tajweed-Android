@@ -1,0 +1,2 @@
+- Mistakes that were found but not shown are now shown; better detection of added words and last vowels
+- No letter goes past the screen edge

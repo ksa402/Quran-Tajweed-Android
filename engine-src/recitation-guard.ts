@@ -7,10 +7,11 @@
  *
  *  - Position: a move to a far place (not the next few words, not an ayah start nearby) is shown only after the
  *    tracker has followed 3 consecutive words there. Non-locked states never move the shown word.
- *  - Mistakes: an issue raised while the tracker is holding/lost, right after resuming, or far from where the
- *    reciter actually is, is speech that is not recitation and is dropped. A plausible issue is shown (red + vibrate in
- *    the app) once the reciter has gone on past it: the engine confirmed it (wrong / added word), or, for a skip,
- *    three more words were read in order.
+ *  - Mistakes: what the engine confirms is shown (red + vibrate in the app) as soon as the reciter is past it, and what
+ *    is confirmed when the session ends is shown then. A mistake often makes the tracker hold or lose its place, and
+ *    one can come before the first lock, so neither is a reason to drop it. Only a burst of issues during one such
+ *    stretch (TALK_ISSUES), or one far from where the reciter is, is speech that is not recitation. A skip is also
+ *    shown without confirmation once three more words were read in order.
  *  - Once shown, a mark stays. It is cleared only by a real self-correction: the reciter went back to the word and
  *    read on past it again without a new issue there. Engine `resolved` / `uncertain` events alone never clear it.
  */
@@ -31,8 +32,11 @@ const RESUME_WORDS = 2;
 /** An issue is plausible only this close to the reciter's position when it was raised. */
 const ISSUE_BEHIND = 2;
 const ISSUE_AHEAD = 2;
+const UNSETTLED_REACH = 8;
 /** In-order words past a skip that make it a mistake even before the engine confirms it. */
 const SHOW_AFTER_WORDS = 3;
+/** This many wrong / added words raised in one unsettled stretch (hold, loss) are talking, not recitation. */
+const TALK_ISSUES = 3;
 /** Words past a shown mark, after going back to it, that make a self-correction. */
 const CORRECTED_AFTER_WORDS = 2;
 
@@ -47,8 +51,10 @@ interface Tracked {
   raisedSeq: number;
   /** After it was shown, the reciter went back to (or before) the word. */
   wentBack: boolean;
-  /** Open when the reciter stopped (hold / loss): only the engine's own confirmation may show it now. */
+  /** Open or raised when the reciter stopped (hold / loss) or before the first lock: only the engine's own confirmation may show it. */
   needsConfirm: boolean;
+  /** The unsettled stretch it was raised in, 0 when the reading was steady. */
+  stretch: number;
 }
 
 export class RecitationGuard {
@@ -62,6 +68,9 @@ export class RecitationGuard {
   /** In-order words read since the last hold / loss / far move. */
   private steady = 0;
   private unstable = false;
+  /** Counts the unsettled stretches, and the wrong / added words raised in the current one. */
+  private stretch = 1;
+  private stretchIssues = 0;
   /** Increases with every accepted in-order step: lets an issue know how far reading went since it was raised. */
   private seq = 0;
   private readonly tracked = new Map<string, Tracked>();
@@ -125,7 +134,11 @@ export class RecitationGuard {
   }
 
   private destabilise(): void {
-    if (!this.unstable) for (const t of this.tracked.values()) if (!t.shown) t.needsConfirm = true;
+    if (!this.unstable) {
+      for (const t of this.tracked.values()) if (!t.shown) t.needsConfirm = true;
+      this.stretch++;
+      this.stretchIssues = 0;
+    }
     this.unstable = true;
     this.steady = 0;
   }
@@ -195,10 +208,7 @@ export class RecitationGuard {
         // once reading clearly went on past it.
         const skip = t.last.errorClass === "omitted_word" || t.last.errorClass === "skipped_passage";
         const ready = t.engineState === "confirmed" ? past >= 1 : skip && !t.needsConfirm && past >= SHOW_AFTER_WORDS;
-        if (!this.unstable && at > t.to && ready) {
-          t.shown = true;
-          out.push({ ...t.last, state: "confirmed" });
-        }
+        if (!this.unstable && at > t.to && ready) out.push(this.show(t));
         continue;
       }
       // Went back over the word: landed on or before it, or a run that started on or before it (the tracker reports
@@ -210,6 +220,16 @@ export class RecitationGuard {
       }
     }
     return out;
+  }
+
+  private show(t: Tracked): EngineEvent {
+    t.shown = true;
+    return { ...t.last, state: "confirmed" };
+  }
+
+  /** The session ended: what the engine confirmed and the reader has not seen yet. */
+  end(): EngineEvent[] {
+    return [...this.tracked.values()].filter((t) => !t.shown && t.engineState === "confirmed").map((t) => this.show(t));
   }
 
   private range(ev: CheckerEvent): [number, number] | null {
@@ -245,6 +265,7 @@ export class RecitationGuard {
         else if (t.engineState === "resolved") t.raisedSeq = this.seq;
       }
       t.engineState = ev.state;
+      if (ev.state === "confirmed" && !t.shown && !this.unstable && this.shown !== null && this.shown > t.to) return [this.show(t)];
       return [];
     }
     if (ev.state === "resolved" || ev.state === "uncertain") return [];
@@ -266,18 +287,30 @@ export class RecitationGuard {
       const a = this.words[from], b = this.words[to];
       ev = { ...ev, location: { surah: a.surah, ayah: a.ayah, word: a.word, from: { surah: a.surah, ayah: a.ayah, word: a.word }, to: { surah: b.surah, ayah: b.ayah, word: b.word } } as unknown as WordRef };
     }
-    // Raised while the tracker holds / lost its place, or far from where the reciter is: not recitation.
-    const plausible = !this.unstable && here !== null &&
-      (skipOfJump || (to >= here - ISSUE_BEHIND && from <= here + ISSUE_AHEAD));
+    const unsettled = this.unstable || here === null;
+    // Far from where the reciter is: not recitation. While the place is unsettled, the issue may be ahead of it.
+    const plausible = here === null || skipOfJump ||
+      (to >= here - (unsettled ? UNSETTLED_REACH : ISSUE_BEHIND) && from <= here + (unsettled ? UNSETTLED_REACH : ISSUE_AHEAD));
     if (!plausible) {
+      this.dropped.add(ev.id);
+      return [];
+    }
+    if (this.unstable && !skip && ++this.stretchIssues >= TALK_ISSUES) {
+      // A burst: the reciter is talking to someone. None of this stretch's issues are mistakes.
+      for (const o of [...this.tracked.values()]) if (!o.shown && o.stretch === this.stretch) {
+        this.tracked.delete(o.id);
+        this.dropped.add(o.id);
+      }
       this.dropped.add(ev.id);
       return [];
     }
     // A new issue on a word that already shows a mark (another attempt) keeps that mark from being cleared.
     for (const o of this.tracked.values()) if (o.shown && o.from <= to && from <= o.to) o.wentBack = false;
     this.tracked.set(ev.id, {
-      id: ev.id, from, to, last: ev, engineState: ev.state, shown: false, raisedSeq: this.seq, wentBack: false, needsConfirm: false,
+      id: ev.id, from, to, last: ev, engineState: ev.state, shown: false, raisedSeq: this.seq, wentBack: false, needsConfirm: unsettled,
+      stretch: this.unstable ? this.stretch : 0,
     });
-    return [];
+    const t2 = this.tracked.get(ev.id)!;
+    return ev.state === "confirmed" && !this.unstable && here !== null && here > to ? [this.show(t2)] : [];
   }
 }

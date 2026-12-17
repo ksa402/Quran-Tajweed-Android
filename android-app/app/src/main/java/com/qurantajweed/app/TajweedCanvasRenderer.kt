@@ -80,7 +80,9 @@ class CenteredLineToken(
     val isAyahEnd: Boolean,
     val offsetFromLineRight: Float,
     val widthPx: Float,
-    val wordIndex: Int = 0 // 1-based word index in verse, 0 for ayah end marker
+    val wordIndex: Int = 0, // 1-based word index in verse, 0 for ayah end marker
+    /** How far the drawing sticks out to the right of where its text starts (part of [widthPx]). */
+    val inkRightPx: Float = 0f
 ) {
     val wordKey: String get() = "${verse.surahId}:${verse.verseNumber}:$wordIndex"
 }
@@ -90,7 +92,9 @@ class CenteredSurahLine(
     val firstVerseNumber: Int,
     val lineHeightPx: Float,
     val contentWidth: Float,
-    val tokens: List<CenteredLineToken>
+    val tokens: List<CenteredLineToken>,
+    /** Below 1 only when a single word is wider than the screen at the chosen font size. */
+    val scale: Float = 1f
 )
 
 fun buildCenteredSurahLines(
@@ -103,7 +107,10 @@ fun buildCenteredSurahLines(
     if (verses.isEmpty()) return emptyList()
 
     val textSizePx = fontSizeSp * densityPxPerDp
-    val horizontalMargin = 2f
+    // Many words are drawn wider than the advance width in their font (up to several letters' worth), so a word's box is
+    // its drawing. Overhangs up to this size (tails of و ر م under the next word) are ordinary: they only widen the margin.
+    val smallOverhang = textSizePx * 0.12f
+    val horizontalMargin = 2f + smallOverhang
     val maxLineWidth = (availableWidthPx - horizontalMargin * 2f).coerceAtLeast(120f)
     val wordGap = (textSizePx * 0.16f).coerceAtLeast(5f)
     val lineHeightPx = textSizePx * 1.94f
@@ -119,12 +126,33 @@ fun buildCenteredSurahLines(
         val text: String,
         val isAyahEnd: Boolean,
         val widthPx: Float,
-        val wordIndex: Int
+        val wordIndex: Int,
+        val inkRightPx: Float
     )
 
     val rawTokens = ArrayList<RawToken>(verses.size * 10)
     var cachedPage = -1
     val charBuf = CharArray(1)
+    val bounds = android.graphics.Rect()
+
+    /** Adds [text] with the box its drawing needs. Glyphs run right to left from the text's right edge (x = 0). */
+    fun addToken(v: VerseData, text: String, isAyahEnd: Boolean, wordIndex: Int) {
+        var pen = 0f
+        var inkLeft = 0f
+        var inkRight = 0f
+        for (ch in text) {
+            charBuf[0] = ch
+            pen -= measurePaint.measureText(charBuf, 0, 1)
+            measurePaint.getTextBounds(charBuf, 0, 1, bounds)
+            if (!bounds.isEmpty) {
+                inkLeft = minOf(inkLeft, pen + bounds.left)
+                inkRight = maxOf(inkRight, pen + bounds.right)
+            }
+        }
+        val left = if (pen - inkLeft > smallOverhang) inkLeft else pen
+        val right = if (inkRight > smallOverhang) inkRight else 0f
+        rawTokens.add(RawToken(v, text, isAyahEnd, right - left, wordIndex, right))
+    }
 
     for (v in verses) {
         if (v.page != cachedPage) {
@@ -132,20 +160,10 @@ fun buildCenteredSurahLines(
             measurePaint.typeface = repo.getTypefaceForFontId(cachedPage)
         }
         for ((wIdx, w) in v.words.withIndex()) {
-            var tw = 0f
-            for (i in 0 until w.length) {
-                charBuf[0] = w[i]
-                tw += measurePaint.measureText(charBuf, 0, 1)
-            }
-            rawTokens.add(RawToken(v, w, false, tw, wIdx + 1))
+            addToken(v, w, false, wIdx + 1)
         }
         if (v.endGlyph.isNotEmpty()) {
-            var ew = 0f
-            for (i in 0 until v.endGlyph.length) {
-                charBuf[0] = v.endGlyph[i]
-                ew += measurePaint.measureText(charBuf, 0, 1)
-            }
-            rawTokens.add(RawToken(v, v.endGlyph, true, ew, 0))
+            addToken(v, v.endGlyph, true, 0)
         }
     }
 
@@ -178,7 +196,10 @@ fun buildCenteredSurahLines(
             0f
         }
 
-        val lineContentWidth = (totalWordsWidth + effectiveWordGap * (count - 1).coerceAtLeast(0)).coerceAtMost(maxLineWidth)
+        // Whatever the font size and the screen, nothing is drawn past the edge: what still does not fit is scaled down.
+        val naturalWidth = totalWordsWidth + effectiveWordGap * (count - 1).coerceAtLeast(0)
+        val scale = (maxLineWidth / naturalWidth).coerceAtMost(1f)
+        val lineContentWidth = naturalWidth * scale
 
         val placedTokens = ArrayList<CenteredLineToken>(count)
         var currentOffset = 0f
@@ -189,9 +210,10 @@ fun buildCenteredSurahLines(
                     verse = rt.verse,
                     text = rt.text,
                     isAyahEnd = rt.isAyahEnd,
-                    offsetFromLineRight = currentOffset,
-                    widthPx = rt.widthPx,
-                    wordIndex = rt.wordIndex
+                    offsetFromLineRight = currentOffset * scale,
+                    widthPx = rt.widthPx * scale,
+                    wordIndex = rt.wordIndex,
+                    inkRightPx = rt.inkRightPx * scale
                 )
             )
             currentOffset += rt.widthPx + effectiveWordGap
@@ -204,7 +226,8 @@ fun buildCenteredSurahLines(
                 firstVerseNumber = firstVerseNum,
                 lineHeightPx = lineHeightPx,
                 contentWidth = lineContentWidth,
-                tokens = placedTokens
+                tokens = placedTokens,
+                scale = scale
             )
         )
     }
@@ -414,11 +437,11 @@ fun TajweedCenteredLineRow(
             TajweedCanvasRenderer.drawColoredGlyphString(
                 canvas = nativeCanvas,
                 text = t.text,
-                rightX = tRight,
+                rightX = tRight - t.inkRightPx,
                 baselineY = baselineY,
                 fontId = t.verse.page,
                 typeface = pageTypeface,
-                textSizePx = textSizePx,
+                textSizePx = textSizePx * line.scale,
                 repo = repo,
                 paint = paint,
                 isDarkTheme = isDarkTheme,

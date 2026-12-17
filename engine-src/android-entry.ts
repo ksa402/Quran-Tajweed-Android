@@ -63,7 +63,7 @@ function decodeTensor(raw: { type: string; dims: number[]; b64: string }): Tenso
 
 let engine: ReturnType<typeof createEngine> | null = null;
 let session: TilawaSession | null = null;
-let unsubscribe: (() => void) | null = null;
+let unsubscribe: ((flush: boolean) => void) | null = null;
 let initPromise: Promise<void> | null = null;
 let activeStateSpecs: StateSpec[] = [];
 let referenceIndex: ReferenceIndex | null = null;
@@ -72,21 +72,29 @@ let engineKey = "";
 let hasVerifier = false;
 
 /** Engine events go to the app through the recitation guard (see recitation-guard.ts). */
-function subscribeGuarded(s: TilawaSession, surah: number | null): () => void {
+function subscribeGuarded(s: TilawaSession, surah: number | null): (flush: boolean) => void {
   const guard = new RecitationGuard(referenceIndex!.words, { surah, phonemes: referenceIndex!.phonemes });
-  return s.subscribe((ev) => {
+  const send = (events: unknown[]) => {
+    for (const e of events) {
+      try {
+        window.AndroidTilawa?.onEngineEvent(JSON.stringify(e));
+      } catch (_) {}
+    }
+  };
+  const off = s.subscribe((ev) => {
     let out;
     try {
       out = guard.push(ev);
     } catch (_) {
       out = [ev];
     }
-    for (const e of out) {
-      try {
-        window.AndroidTilawa?.onEngineEvent(JSON.stringify(e));
-      } catch (_) {}
-    }
+    send(out);
   });
+  return (flush) => {
+    off();
+    // Mistakes decided when the session ended (the last words before the reader stopped).
+    if (flush) send(guard.end());
+  };
 }
 
 function createNativeOrtBackend(stateSpecs: StateSpec[]): InferenceBackend {
@@ -251,16 +259,16 @@ const TilawaHost = {
   },
 
   async stopSession(): Promise<void> {
-    if (unsubscribe) {
-      unsubscribe();
-      unsubscribe = null;
-    }
+    const off = unsubscribe;
+    unsubscribe = null;
     if (session) {
       const s = session;
       session = null;
+      // end() decides every open mistake, so keep listening until it is done.
       try {
         await s.end();
       } catch (_) {}
+      off?.(true);
       try {
         s.dispose();
       } catch (_) {}

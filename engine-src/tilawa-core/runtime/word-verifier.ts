@@ -52,6 +52,9 @@ const CROP_PAD_10MS = 6;
 const DEFAULT_SHIFT_10MS = 8;
 const GEM_SPAN_PAD_20MS = 4;
 const MAX_DROP_GAP_20MS = 20; // 400 ms or less between consonants to avoid scoring interruptions
+/** Local rule: how far after the letter its vowel may be, and how likely another vowel must be (about 60%) to count as said. */
+const MAX_VOWEL_GAP_20MS = 12;
+const SAID_VOWEL_LOGP = -0.5;
 const DROP_VOWEL_LOGP = -2.5; // a peak above ~8% is enough to veto a deletion
 const MIN_LOCAL_DROP_LLR = 2; // require local support even when the early head is very confident
 
@@ -272,7 +275,23 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         // Waqf safety: pausing on a word legitimately drops its final short vowel to sukun.
         const pausedVowel = ci === curText.length - 1 && SHORT_VOWELS.has(ch) && site.boundary.pausedAfter;
         const [a20, b20] = spans[curStart + ci];
-        const { llr, bestId } = wordCtcPhoneLlr(logProbs, t20, a20, b20, expId, VOCAB_SIZE);
+        let { llr, bestId } = wordCtcPhoneLlr(logProbs, t20, a20, b20, expId, VOCAB_SIZE);
+        // Local rule: a forced alignment can put the written vowel on a blank frame beside the one that was said. The
+        // vowel is judged over everything heard between its neighbours, vowel against vowel.
+        if (SHORT_VOWELS.has(ch)) {
+          const k = curStart + ci;
+          const from = k > 0 ? spans[k - 1][1] : a20;
+          const to = Math.min(k + 1 < spans.length ? spans[k + 1][0] : t20, from + MAX_VOWEL_GAP_20MS);
+          const peak = (id: number) => { let p = -1e30; for (let t = from; t < to; t++) p = Math.max(p, logProbs[t * VOCAB_SIZE + id]); return p; };
+          if (to > from) {
+            const said = [...SHORT_VOWELS].filter((v) => v !== ch).map((v) => charToId.get(v)!).reduce((a, b) => (peak(b) > peak(a) ? b : a));
+            // The other vowel has to be clearly there, not just likelier than an unsaid one.
+            if (peak(said) > SAID_VOWEL_LOGP && peak(said) - peak(expId) > (SHORT_VOWELS.has(idToChar[bestId] ?? "") ? llr : 0)) {
+              llr = peak(said) - peak(expId);
+              bestId = said;
+            }
+          }
+        }
         if (bestId < 0) continue;
         const obsCh = idToChar[bestId];
         if (!obsCh) continue;
@@ -280,7 +299,7 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         if (pausedVowel && !SHORT_VOWELS.has(obsCh)) continue;
         const errClass = confusionClass(ch, obsCh);
         if (!errClass) continue;
-        const need = cfg.slipNeed ?? (pausedVowel ? 6.5 : errClass === "short_vowel" ? 6.0 : 6.8);
+        const need = cfg.slipNeed ?? (pausedVowel ? 5.0 : errClass === "short_vowel" ? 5.0 : 6.8);
         if (llr < need) continue;
         const candidateWord = curText.slice(0, ci) + obsCh + curText.slice(ci + 1);
         if (site.isExactForm(candidateWord)) continue;
