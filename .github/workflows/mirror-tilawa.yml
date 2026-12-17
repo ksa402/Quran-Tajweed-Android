@@ -1,0 +1,55 @@
+name: Back up Tilawa releases
+
+# Every day, copies each new Tilawa model release (github.com/yazinsai/tilawa) and a snapshot of the engine source
+# into releases of this repository, so the project keeps working even if upstream removes or changes them.
+# The copies are pre-releases, so they never become the "latest" release the app updates itself from.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/mirror-tilawa.yml'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: mirror-tilawa
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM: yazinsai/tilawa
+    steps:
+      - name: Copy new model releases
+        run: |
+          set -euo pipefail
+          for tag in $(gh api "repos/$UPSTREAM/releases?per_page=30" --jq '.[] | select(.tag_name | startswith("models-")) | .tag_name'); do
+            mine="tilawa-backup-$tag"
+            if gh release view "$mine" >/dev/null 2>&1; then echo "$mine already backed up"; continue; fi
+            rm -rf work && mkdir work && cd work
+            gh release download "$tag" --repo "$UPSTREAM"
+            if [ -f SHA256SUMS ]; then sha256sum -c --ignore-missing SHA256SUMS; fi
+            # Engine source and licences as they were when this copy was made.
+            git clone -q --depth 1 "https://github.com/$UPSTREAM" src
+            commit=$(git -C src rev-parse HEAD)
+            cp src/LICENSE LICENSE-tilawa.txt
+            cp src/NOTICE.md NOTICE-tilawa.md
+            tar --exclude=.git -czf "tilawa-source-${commit:0:8}.tar.gz" src
+            rm -rf src
+            printf 'Unmodified backup of %s release `%s` (source snapshot %s). Weights and credits: see NOTICE-tilawa.md and LICENSE-tilawa.txt.\n' "$UPSTREAM" "$tag" "$commit" > notes.md
+            files=$(ls | grep -v '^notes.md$')
+            # Draft first, publish once every file is uploaded, so a failed run is retried in full.
+            gh release delete "$mine" --yes >/dev/null 2>&1 || true
+            gh release create "$mine" $files --draft --prerelease --latest=false --title "Backup: Tilawa $tag" --notes-file notes.md
+            gh release edit "$mine" --draft=false --prerelease --latest=false
+            gh issue create --title "Tilawa $tag was backed up: check whether the app should adopt it" \
+              --body "A new Tilawa model release was copied to [$mine](https://github.com/$GH_REPO/releases/tag/$mine). Adopting a new model family needs a matching engine update and a test, so it is not switched on automatically." || true
+            cd ..
+          done
