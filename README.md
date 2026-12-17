@@ -5,7 +5,7 @@
 > **100% Offline • On-Device AI Voice Tracking (Tilawa v3 + v5) • FOSS (MIT) • Material 3 • 604 Madinah Mushaf Fonts • Arabic & English (RTL / LTR)**
 
 - **Package ID:** `com.qurantajweed.app`
-- **Version:** `2.11.1`
+- **Version:** `2.11.2`
 - **Min SDK:** Android 8.0 (API 26) • **Target SDK:** Android 16 (API 36)
 - **License:** [MIT](./LICENSE)
 - **🌐 نسخة الويب (جرّب التطبيق مباشرة من المتصفح) / Live Web Version:** **[ksa402.github.io/Quran-Tajweed-Web](https://ksa402.github.io/Quran-Tajweed-Web/)** ([المستودع / Source Repo](https://github.com/ksa402/Quran-Tajweed-Web))
@@ -45,7 +45,7 @@
 ### التحميل والتثبيت / تجربة نسخة الويب
 - **تجربة التطبيق مباشرة عبر المتصفح (نسخة الويب الكاملة):** يمكنك استخدام وتجربة التطبيق بكامل مميزاته (بما فيها التتبع بالصوت عبر الذكاء الاصطناعي المحلي) مباشرة على موقع الويب: **[https://ksa402.github.io/Quran-Tajweed-Web/](https://ksa402.github.io/Quran-Tajweed-Web/)** (الكود المصدري: **[Quran-Tajweed-Web](https://github.com/ksa402/Quran-Tajweed-Web)**).
 - يمكنك تحميل ملف تطبيق الأندرويد من صفحة [الإصدارات (**Releases**)](../../releases/latest) أو إضافته في متاجر التطبيقات مفتوحة المصدر (مثل Obtainium / Neo Store / Orion):
-- آخر إصدار: **[صفحة الإصدارات (Releases)](../../releases/latest)** (`v2.11.1` • مضغوط ومحسن بـ R8). يوجد ملفان: `arm64-v8a` لمعظم الجوالات الحديثة، و`armeabi-v7a` للأجهزة القديمة 32 بت.
+- آخر إصدار: **[صفحة الإصدارات (Releases)](../../releases/latest)** (`v2.11.2` • مضغوط ومحسن بـ R8). يوجد ملفان: `arm64-v8a` لمعظم الجوالات الحديثة، و`armeabi-v7a` للأجهزة القديمة 32 بت.
 
 ### البناء من المصدر
 يتطلب JDK 17 أو أحدث وAndroid SDK 36.
@@ -80,7 +80,7 @@ An open-source, **100% offline** Android application (**Quran Tajweed**) for rea
 ### Download & Install / Try the Web Version
 - **Try directly in your browser (Full Web Edition):** You can try and use the full web version (including on-device AI voice recitation tracking) right here: **[https://ksa402.github.io/Quran-Tajweed-Web/](https://ksa402.github.io/Quran-Tajweed-Web/)** (Source repo: **[Quran-Tajweed-Web](https://github.com/ksa402/Quran-Tajweed-Web)**).
 - Download the Android APK directly from the **[Releases](../../releases/latest)** tab or add this repository URL to **Obtainium / Neo Store / Orion**:
-- Latest APK: **[Releases](../../releases/latest)** (`v2.11.1` • R8-shrunk release build). Two files: `arm64-v8a` for most modern phones, `armeabi-v7a` for old 32-bit devices.
+- Latest APK: **[Releases](../../releases/latest)** (`v2.11.2` • R8-shrunk release build). Two files: `arm64-v8a` for most modern phones, `armeabi-v7a` for old 32-bit devices.
 
 ### Build from Source
 Requires JDK 17 or newer and Android SDK 36.

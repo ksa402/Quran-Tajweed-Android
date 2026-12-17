@@ -270,15 +270,17 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         const ch = curText[ci];
         const expId = ids[curStart + ci];
         // Waqf safety: pausing on a word legitimately drops its final short vowel to sukun.
-        if (ci === curText.length - 1 && SHORT_VOWELS.has(ch) && site.boundary.pausedAfter) continue;
+        const pausedVowel = ci === curText.length - 1 && SHORT_VOWELS.has(ch) && site.boundary.pausedAfter;
         const [a20, b20] = spans[curStart + ci];
         const { llr, bestId } = wordCtcPhoneLlr(logProbs, t20, a20, b20, expId, VOCAB_SIZE);
         if (bestId < 0) continue;
         const obsCh = idToChar[bestId];
         if (!obsCh) continue;
+        // Local rule: dropping the vowel is fine, but saying another one clearly is a mistake, pause or not.
+        if (pausedVowel && !SHORT_VOWELS.has(obsCh)) continue;
         const errClass = confusionClass(ch, obsCh);
         if (!errClass) continue;
-        const need = cfg.slipNeed ?? (errClass === "short_vowel" ? 6.0 : 6.8);
+        const need = cfg.slipNeed ?? (pausedVowel ? 6.5 : errClass === "short_vowel" ? 6.0 : 6.8);
         if (llr < need) continue;
         const candidateWord = curText.slice(0, ci) + obsCh + curText.slice(ci + 1);
         if (site.isExactForm(candidateWord)) continue;

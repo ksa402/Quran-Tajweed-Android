@@ -202,6 +202,8 @@ const HELD = 2;
 const MIN_HARD = 2;
 /** Inserted phonemes between two words that make an added word. */
 const MIN_ADDED = 3;
+/** Local rule `extraSpeech`: mean decoder confidence of an added word that needs no further support. */
+const EXTRA_CLARITY = 0.6;
 /** A visit counts as reciting the word once it covers this share of it; less is a cut-off attempt. */
 const MIN_COVERAGE = 0.5;
 /** Matched phonemes past an error's word that make the next word's onset. */
@@ -1026,7 +1028,20 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
   };
 
   const sureOf = (o: Open) =>
-    ((declared && !latched) || trackerLocked) && heardSure(o.issue) && supported(o.issue) !== false && flankHeld(o.issue);
+    ((declared && !latched) || trackerLocked) && heardSure(o.issue) && (supported(o.issue) !== false || extraSpeech(o.issue)) && flankHeld(o.issue);
+
+  /**
+   * Local rule: a word the reciter added, clearly heard between two words that were read right. `supported` scores it
+   * together with both neighbours and so rejects words heard letter for letter. Six well-known reciters never raise
+   * such an issue in 2070 words, so clear speech of two or more consonants is enough.
+   */
+  const extraSpeech = (issue: Issue): boolean => {
+    if (clarity(issue) < EXTRA_CLARITY) return false;
+    const heard = consonantCount(heardSpan(issue));
+    if (issue.cls === "added_word") return heard >= 2;
+    // The same, when the alignment took the added word and its neighbour for one wrong word.
+    return issue.cls === "wrong_word" && heard - consonantCount(ref.slice(words[issue.word].start, words[issue.last].end)) >= 2;
+  };
 
   /** Confirm frozen slot accusations, or drop the ones that named the copy the continuation rejected. */
   const releaseFrozen = (out: CheckerEvent[], drop: boolean, from = -1, end = Infinity) => {
