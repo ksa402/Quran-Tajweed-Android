@@ -1,8 +1,7 @@
-import { createEngine, loadReferenceIndex } from "./tilawa-core/index.js";
-import { createWordVerifier } from "./tilawa-core/runtime/word-verifier.js";
+import { createVoiceEngine, engineOf, parseReference, statesOf } from "./voice-engine.js";
+import type { VoiceEngine } from "./voice-engine.js";
 import { pronunciationPolicy } from "./pronunciation-policy.js";
-import { BUNDLED_PHRASES } from "./tilawa-core/tilawa.js";
-import type { InferenceBackend, LoadedModel, StateSpec, Tensor } from "./tilawa-core/runtime/model.js";
+import type { InferenceBackend, Tensor } from "./tilawa-core/runtime/model.js";
 import type { TilawaSession } from "./tilawa-core/session.js";
 import type { ReferenceIndex } from "./tilawa-core/engine/index.js";
 import { RecitationGuard } from "./recitation-guard.js";
@@ -10,13 +9,14 @@ import { RecitationGuard } from "./recitation-guard.js";
 declare global {
   interface Window {
     AndroidTilawa?: {
-      getRefChunkCount(): number;
+      /** Opens the Quran reference of an engine (see voice-engine.ts) and says in how many parts it comes. */
+      getRefChunkCount(engine: number): number;
       getRefChunk(index: number): string;
       resetInferenceStates(stateSpecsJson: string): string;
-      runStep(xB64: string, dimsJson: string): string;
+      runStep(xB64: string, dimsJson: string, inputName: string): string;
       /** Catalog entry (models/models.json) of the model Kotlin loaded, plus `verifierReady`. */
       getModelSpec(): string;
-      runVerifier(fbankB64: string, dimsJson: string): string;
+      runVerifier(xB64: string, dimsJson: string, inputName: string, lengthsName: string): string;
       onEngineEvent(eventJson: string): void;
       onHostReady(): void;
       onSessionReady(): void;
@@ -61,12 +61,14 @@ function decodeTensor(raw: { type: string; dims: number[]; b64: string }): Tenso
   };
 }
 
-let engine: ReturnType<typeof createEngine> | null = null;
+let engine: VoiceEngine | null = null;
 let session: TilawaSession | null = null;
 let unsubscribe: ((flush: boolean) => void) | null = null;
 let initPromise: Promise<void> | null = null;
-let activeStateSpecs: StateSpec[] = [];
+let activeStateSpecs: ReturnType<typeof statesOf> = [];
 let referenceIndex: ReferenceIndex | null = null;
+/** The engine `referenceIndex` belongs to. */
+let referenceEngine = 0;
 /** The model (and verifier) `engine` was made for; it is rebuilt when the app switches version. */
 let engineKey = "";
 let hasVerifier = false;
@@ -97,18 +99,18 @@ function subscribeGuarded(s: TilawaSession, surah: number | null): (flush: boole
   };
 }
 
-function createNativeOrtBackend(stateSpecs: StateSpec[]): InferenceBackend {
+function createNativeOrtBackend(stateSpecs: typeof activeStateSpecs, inputName: string): InferenceBackend {
   const dummyStateTensor: Tensor = { type: "float32", data: new Float32Array(0), dims: [0] };
   return {
     name: "onnxruntime-android",
     async run(feeds: Record<string, Tensor>): Promise<Record<string, Tensor>> {
       const bridge = window.AndroidTilawa;
       if (!bridge) throw new Error("AndroidTilawa bridge unavailable");
-      const x = feeds.x;
-      if (!x) throw new Error("Missing x input tensor");
+      const x = feeds[inputName];
+      if (!x) throw new Error(`Missing ${inputName} input tensor`);
       const xBytes = new Uint8Array(x.data.buffer, x.data.byteOffset, x.data.byteLength);
       const xB64 = bytesToBase64(xBytes);
-      const responseStr = bridge.runStep(xB64, JSON.stringify(Array.from(x.dims)));
+      const responseStr = bridge.runStep(xB64, JSON.stringify(Array.from(x.dims)), inputName);
       const parsed = JSON.parse(responseStr) as {
         error?: string;
         outputs?: Record<string, { type: string; dims: number[]; b64: string }>;
@@ -120,10 +122,8 @@ function createNativeOrtBackend(stateSpecs: StateSpec[]): InferenceBackend {
       for (const [k, v] of Object.entries(parsed.outputs || {})) {
         result[k] = decodeTensor(v);
       }
-      // Listener only passes new_* states back to feeds; real state tensors live natively in Kotlin
-      for (const s of stateSpecs) {
-        result[`new_${s.name}`] = dummyStateTensor;
-      }
+      // The listener only passes the new states back to feeds; real state tensors live natively in Kotlin
+      for (const s of stateSpecs) result[s.out] = dummyStateTensor;
       return result;
     },
     async release(): Promise<void> {
@@ -140,16 +140,18 @@ function parseOutputs(json: string): Record<string, Tensor> {
   return out;
 }
 
-/** The word verifier runs in Kotlin too. A failed run means "nothing found", never a stopped session. */
+/** The verifier runs in Kotlin too. A failed run means "nothing found", never a stopped session. */
 const verifierBackend: InferenceBackend = {
   name: "onnxruntime-android",
   async run(feeds) {
     try {
-      const x = feeds.fbank;
+      const inputName = Object.keys(feeds).find((k) => feeds[k].type === "float32")!;
+      const lengthsName = Object.keys(feeds).find((k) => feeds[k].type === "int64")!;
+      const x = feeds[inputName];
       const bytes = new Uint8Array(x.data.buffer, x.data.byteOffset, x.data.byteLength);
-      return parseOutputs(window.AndroidTilawa!.runVerifier(bytesToBase64(bytes), JSON.stringify(Array.from(x.dims))));
+      return parseOutputs(window.AndroidTilawa!.runVerifier(bytesToBase64(bytes), JSON.stringify(Array.from(x.dims)), inputName, lengthsName));
     } catch (err) {
-      console.error("Word verifier", err);
+      console.error("Verifier", err);
       return {};
     }
   },
@@ -166,28 +168,26 @@ const TilawaHost = {
       const key = `${spec.modelId}@${spec.version}+${spec.verifierReady ? spec.verifier.id : ""}`;
       if (engine && key === engineKey) return;
 
-      if (!referenceIndex) {
-        const chunkCount = bridge.getRefChunkCount();
-        if (chunkCount <= 0) throw new Error("Failed to read ref-v3.json chunks");
+      const level = engineOf(spec);
+      if (!referenceIndex || referenceEngine !== level) {
+        engine = null;
+        referenceIndex = null;
+        const chunkCount = bridge.getRefChunkCount(level);
+        if (chunkCount <= 0) throw new Error("Failed to read the Quran reference");
         const parts: string[] = [];
         for (let i = 0; i < chunkCount; i++) parts.push(bridge.getRefChunk(i));
-        referenceIndex = loadReferenceIndex(JSON.parse(parts.join("")));
+        referenceIndex = parseReference(level, JSON.parse(parts.join("")));
+        referenceEngine = level;
       }
 
-      activeStateSpecs = spec.manifest.states;
+      activeStateSpecs = statesOf(spec);
       hasVerifier = Boolean(spec.verifierReady);
-      const model: LoadedModel = {
-        manifest: spec.manifest,
-        backend: createNativeOrtBackend(activeStateSpecs),
-        supported: spec.supported,
-        ...(hasVerifier && { wordVerifier: createWordVerifier({ ...spec.verifier, base: "" }, verifierBackend) }),
-      };
-      engine = createEngine({
-        reference: referenceIndex,
-        phrases: BUNDLED_PHRASES,
-        model,
-        info: { modelRelease: spec.version, modelSha256: spec.sha256, tier: "full", backend: "onnxruntime-android" },
-      });
+      engine = createVoiceEngine(
+        spec,
+        referenceIndex,
+        createNativeOrtBackend(activeStateSpecs, level >= 2 ? "fbank" : "x"),
+        hasVerifier ? verifierBackend : null,
+      );
       engineKey = key;
     })();
     return initPromise;

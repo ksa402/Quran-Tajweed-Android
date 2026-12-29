@@ -6,37 +6,15 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
-import * as ort from "onnxruntime-node";
-import { createEngine, loadReferenceIndex } from "../tilawa-core/index.js";
-import { BUNDLED_PHRASES } from "../tilawa-core/tilawa.js";
-import { createWordVerifier } from "../tilawa-core/runtime/word-verifier.js";
+import { loadEngine } from "./load.js";
 import { RecitationGuard } from "../recitation-guard.js";
 import { pronunciationPolicy } from "../pronunciation-policy.js";
 
 const [entryPath, modelPath, verifierPath] = process.argv.slice(2);
-const entry = JSON.parse(readFileSync(entryPath, "utf8"));
-const ref = new URL("../../android-app/app/src/main/assets/tilawa/ref-v3.bin", import.meta.url);
-const reference = loadReferenceIndex(JSON.parse(gunzipSync(readFileSync(ref)).toString("utf8")));
-
-async function backend(path: string): Promise<any> {
-  const s = await ort.InferenceSession.create(path);
-  return {
-    name: "onnxruntime-node",
-    async run(feeds: any) {
-      const f: any = {};
-      for (const k in feeds) f[k] = new ort.Tensor(feeds[k].type, feeds[k].data, feeds[k].dims);
-      return (await s.run(f)) as any;
-    },
-    async release() {},
-  };
-}
-
-const model: any = { manifest: entry.manifest, backend: await backend(modelPath), supported: entry.supported };
-if (verifierPath) model.wordVerifier = createWordVerifier({ ...entry.verifier, base: "" }, await backend(verifierPath));
-const engine = createEngine({
-  reference, phrases: BUNDLED_PHRASES, model,
-  info: { modelRelease: entry.version, modelSha256: entry.sha256, tier: "full", backend: "onnxruntime-node" },
+const { engine, reference } = await loadEngine(entryPath, modelPath, verifierPath).catch((e): never => {
+  // The engine checks the model's layout, phonemes and gate itself.
+  console.error("This engine cannot run the model:", e);
+  process.exit(2);
 });
 
 const dir = new URL("./.audio/", import.meta.url);

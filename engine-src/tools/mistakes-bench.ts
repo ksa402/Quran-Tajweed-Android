@@ -7,11 +7,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
-import * as ort from "onnxruntime-node";
-import { createEngine, loadReferenceIndex } from "../tilawa-core/index.js";
-import { BUNDLED_PHRASES } from "../tilawa-core/tilawa.js";
-import { createWordVerifier } from "../tilawa-core/runtime/word-verifier.js";
+import { loadEngine, reference as referenceOf } from "./load.js";
 import { RecitationGuard } from "../recitation-guard.js";
 import { pronunciationPolicy } from "../pronunciation-policy.js";
 
@@ -24,19 +20,11 @@ const joined = process.argv.includes("--joined");
 const single = process.argv.includes("--single");
 const part = /^--part=(\d+)\/(\d+)$/.exec(process.argv.find((a) => a.startsWith("--part=")) ?? "");
 const record = process.argv.find((a) => a.startsWith("--record="))?.slice(9);
-const entry = JSON.parse(readFileSync(entryPath, "utf8"));
-const ref = new URL("../../android-app/app/src/main/assets/tilawa/ref-v3.bin", import.meta.url);
-const reference: any = loadReferenceIndex(JSON.parse(gunzipSync(readFileSync(ref)).toString("utf8")));
+const { engine, reference: own } = await loadEngine(entryPath, modelPath, verifierPath, 1);
+// The cases are always chosen from the same reference, so every version is given the same ones.
+const reference = referenceOf(1);
 const words: any[] = reference.words;
 const ph = (i: number): string => reference.phonemes.slice(words[i].start, words[i].end);
-
-async function backend(path: string): Promise<any> {
-  const s = await ort.InferenceSession.create(path, { intraOpNumThreads: 1, interOpNumThreads: 1 });
-  return { name: "node", async run(f0: any) { const f: any = {}; for (const k in f0) f[k] = new ort.Tensor(f0[k].type, f0[k].data, f0[k].dims); return (await s.run(f)) as any; }, async release() {} };
-}
-const model: any = { manifest: entry.manifest, backend: await backend(modelPath), supported: entry.supported,
-  wordVerifier: createWordVerifier({ ...entry.verifier, base: "" }, await backend(verifierPath)) };
-const engine = createEngine({ reference, phrases: BUNDLED_PHRASES, model, info: { modelRelease: "1", modelSha256: entry.sha256, tier: "full", backend: "node" } });
 
 // ---- audio of single words
 const dir = new URL("./.audio/wbw/", import.meta.url);
@@ -166,7 +154,7 @@ for (const [n, c] of cases.entries()) {
   let pcm: Float32Array;
   try { pcm = raws ? readRaw(c.note) : joined ? await recite(c.seq, n % 2 ? c.seq.findIndex((w, k) => k > 0 && w !== c.seq[k - 1] + 1) : -1) : await speak(c.seq); } catch (e) { console.log(String(e)); continue; }
   const session = engine.startMemorization({ surah: c.surah, fromAyah: c.from, toAyah: c.to }, { confirm: { after: "next-word" }, minConfidence: 0.3, countSelfCorrections: false, pronunciation: pronunciationPolicy });
-  const guard = new RecitationGuard(words as any, { surah: c.surah, phonemes: reference.phonemes });
+  const guard = new RecitationGuard(own.words, { surah: c.surah, phonemes: own.phonemes });
   const raw = new Map<string, any>(), shown = new Map<string, any>();
   const idx = (e: any) => { const l = e.location.from ?? e.location; return words.findIndex((w) => w.surah === l.surah && w.ayah === l.ayah && w.word === l.word); };
   session.subscribe((e: any) => {

@@ -9,6 +9,11 @@
     one consonant changed (pronunciation pairs like ق/ك excepted).
   - `engine/checker.ts` `extraSpeech()`: a clearly heard added word counts without the neighbour comparison that rejected it.
   - `runtime/word-verifier.ts`: before a pause, dropping the last vowel is fine but saying another one is a mistake.
+- `tilawa-v6/` — the engine of v6 on (`@tilawa/core` 3.1.0, unmodified: only the files the sessions need). v6 has other
+  phonemes, its own Quran reference (`ref-v6-45.bin`) and a verifier it cannot run without, and `@tilawa/core` 3 no
+  longer runs v2 and v3, so both engines are kept.
+- `voice-engine.ts` — picks the engine from the `engine` field of a models.json entry (1: v2, v3; 2: v6). The website
+  has a copy of this file and of both engines. App versions older than an engine skip its entries.
 - `recitation-guard.ts` — between the engine and the app: hides accusations made while you talk / pause, shows a red
   mark only after you read on (and keeps it), clears it only when you go back and re-read the word, and ignores far
   position jumps until they're confirmed.
@@ -22,7 +27,7 @@ npm run sim      # scenario report
 npm run build    # writes the asset
 ```
 
-The vendored engine is `@tilawa/core` 2.5.1. Checks on real recitations (needs ffmpeg):
+The engine in `tilawa-core/` is `@tilawa/core` 2.5.1. Checks on real recitations (needs ffmpeg):
 
 ```
 npx tsx tools/check-model.ts entry.json model.onnx verifier.onnx   # one entry of models/models.json

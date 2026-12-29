@@ -137,6 +137,8 @@ class TilawaRecitationEngine(private val appContext: Context) {
     private var loadedModel: TilawaModel? = null
     private val ortLock = Any()
     private val cachedStateTensors = HashMap<String, OnnxTensor>()
+    /** Output name to the state input it replaces for the next step. */
+    private val stateOfOutput = HashMap<String, String>()
     private var cachedRefText: String? = null
 
     private var webView: WebView? = null
@@ -158,12 +160,13 @@ class TilawaRecitationEngine(private val appContext: Context) {
     private fun modelsDir(): File = File(appContext.filesDir, "tilawa").apply { if (!exists()) mkdirs() }
     private fun onDisk(f: TilawaFile): File = File(modelsDir(), f.name)
     private fun has(f: TilawaFile): Boolean = onDisk(f).let { it.exists() && it.length() == f.bytes }
+    private fun canRun(m: TilawaModel): Boolean = m.needed.all(::has)
 
     /** The version that should be used: the reader's choice, else the newest. */
     private fun wanted(): TilawaModel = catalog.models.let { l -> l.firstOrNull { it.id == selectedModelId } ?: l.first() }
 
     /** The version that can run now: the wanted one, or whatever is on the device until it has been downloaded. */
-    private fun installed(): TilawaModel? = wanted().takeIf { has(it.file) } ?: catalog.models.firstOrNull { has(it.file) }
+    private fun installed(): TilawaModel? = wanted().takeIf(::canRun) ?: catalog.models.firstOrNull(::canRun)
 
     fun isModelReady(): Boolean = installed() != null
 
@@ -227,8 +230,8 @@ class TilawaRecitationEngine(private val appContext: Context) {
             var error: Exception? = null
             for (f in files) {
                 val e = download(f) { got -> _state.update { it.copy(downloadProgress = ((before + got).toFloat() / total).coerceIn(0f, 1f)) } }
-                // The verifier only adds letter checks: tracking works without it, and it is tried again next time.
-                if (e != null && f === model.file) { error = e; break }
+                // An optional verifier only adds letter checks: tracking works without it, and it is tried again next time.
+                if (e != null && f in model.needed) { error = e; break }
                 before += f.bytes
             }
             if (error == null) removeOtherModels(model)
@@ -486,10 +489,14 @@ class TilawaRecitationEngine(private val appContext: Context) {
                 loadedModel = model
             }
             val v = model.verifier
-            if (checkPronunciation && verifierSession == null && v != null && has(v)) {
+            if ((checkPronunciation || model.verifierRequired) && verifierSession == null && v != null && has(v)) {
                 verifierSession = try {
                     env.createSession(onDisk(v).absolutePath, OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) })
-                } catch (e: Exception) { Log.w(TAG, "Word verifier not loaded", e); null }
+                } catch (e: Exception) {
+                    if (model.verifierRequired) throw e
+                    Log.w(TAG, "Word verifier not loaded", e)
+                    null
+                }
             }
         }
     }
@@ -667,17 +674,19 @@ class TilawaRecitationEngine(private val appContext: Context) {
     }
 
     private inner class JsBridge {
+        /** Opens the Quran reference written in the phonemes of [engine] (the catalog's `engine` field). */
         @JavascriptInterface
-        fun getRefChunkCount(): Int {
+        fun getRefChunkCount(engine: Int): Int {
+            val name = if (engine >= 2) "ref-v6-45.bin" else "ref-v3.bin"
             return try {
-                val text = cachedRefText ?: GZIPInputStream(appContext.assets.open("tilawa/ref-v3.bin"))
+                val text = GZIPInputStream(appContext.assets.open("tilawa/$name"))
                     .bufferedReader(Charsets.UTF_8)
                     .use { it.readText() }
                     .also { cachedRefText = it }
                 val chunkSize = 256 * 1024
                 (text.length + chunkSize - 1) / chunkSize
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to open ref-v3.bin", e)
+                Log.e(TAG, "Failed to open $name", e)
                 0
             }
         }
@@ -703,22 +712,22 @@ class TilawaRecitationEngine(private val appContext: Context) {
             JSONObject(m.spec.toString()).put("verifierReady", verifierSession != null).toString()
         }
 
-        /** Runs the word verifier on one word's features. */
+        /** Runs the verifier on the features of one word or phrase. The input names depend on the model. */
         @JavascriptInterface
-        fun runVerifier(fbankB64: String, dimsJson: String): String = synchronized(ortLock) {
+        fun runVerifier(xB64: String, dimsJson: String, inputName: String, lengthsName: String): String = synchronized(ortLock) {
             val session = verifierSession
             val env = ortEnv
             if (session == null || env == null) return@synchronized JSONObject().put("error", "Verifier not loaded").toString()
             try {
                 val d = JSONArray(dimsJson)
                 val dims = LongArray(d.length()) { d.getLong(it) }
-                val raw = Base64.decode(fbankB64, Base64.DEFAULT)
+                val raw = Base64.decode(xB64, Base64.DEFAULT)
                 val bb = ByteBuffer.allocateDirect(raw.size).order(ByteOrder.LITTLE_ENDIAN)
                 bb.put(raw)
                 bb.rewind()
                 OnnxTensor.createTensor(env, bb.asFloatBuffer(), dims).use { x ->
                     OnnxTensor.createTensor(env, longArrayOf(dims[1])).use { len ->
-                        session.run(mapOf("fbank" to x, "lengths" to len)).use { res ->
+                        session.run(mapOf(inputName to x, lengthsName to len)).use { res ->
                             val outs = JSONObject()
                             for (e in res) (e.value as? OnnxTensor)?.let { outs.put(e.key, encodeTensor(it)) }
                             JSONObject().put("outputs", outs).toString()
@@ -747,10 +756,12 @@ class TilawaRecitationEngine(private val appContext: Context) {
                 try {
                     val env = ortEnv ?: return@synchronized JSONObject().put("error", "ONNX env not ready").toString()
                     clearNativeStateTensors()
+                    stateOfOutput.clear()
                     val specs = JSONArray(stateSpecsJson)
                     for (i in 0 until specs.length()) {
                         val s = specs.getJSONObject(i)
                         val name = s.getString("name")
+                        stateOfOutput[s.getString("out")] = name
                         val dtype = s.getString("dtype")
                         val shapeArr = s.getJSONArray("shape")
                         val dims = LongArray(shapeArr.length()) { idx -> shapeArr.getLong(idx) }
@@ -801,7 +812,7 @@ class TilawaRecitationEngine(private val appContext: Context) {
         }
 
         @JavascriptInterface
-        fun runStep(xB64: String, dimsJson: String): String {
+        fun runStep(xB64: String, dimsJson: String, inputName: String): String {
             return synchronized(ortLock) {
                 val session = ortSession
                 val env = ortEnv
@@ -821,7 +832,7 @@ class TilawaRecitationEngine(private val appContext: Context) {
                     xTensor = OnnxTensor.createTensor(env, bb.asFloatBuffer(), dims)
 
                     val inputMap = HashMap<String, OnnxTensor>(cachedStateTensors.size + 1)
-                    inputMap["x"] = xTensor
+                    inputMap[inputName] = xTensor
                     inputMap.putAll(cachedStateTensors)
 
                     result = session.run(inputMap)
@@ -839,8 +850,8 @@ class TilawaRecitationEngine(private val appContext: Context) {
                         val bytes = ByteArray(outBb.remaining())
                         outBb.get(bytes)
 
-                        if (outName.startsWith("new_")) {
-                            val stateName = outName.removePrefix("new_")
+                        val stateName = stateOfOutput[outName]
+                        if (stateName != null) {
                             val directNext = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.LITTLE_ENDIAN)
                             directNext.put(bytes)
                             directNext.rewind()

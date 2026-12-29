@@ -1,0 +1,2 @@
+- New voice model Tilawa v6: 37 MB instead of 67, with fewer false alerts
+- It downloads by itself on Wi-Fi; an older version can be picked in Settings

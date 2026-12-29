@@ -11,7 +11,16 @@ import java.net.URL
 data class TilawaFile(val name: String, val bytes: Long, val sha256: String, val urls: List<String>)
 
 /** One released Tilawa voice model. [spec] is its raw catalog entry: the engine host reads the model's manifest from it. */
-data class TilawaModel(val id: String, val name: String, val file: TilawaFile, val verifier: TilawaFile?, val verifierName: String?, val spec: JSONObject) {
+data class TilawaModel(
+    val id: String, val name: String, val file: TilawaFile, val verifier: TilawaFile?,
+    /** Named only when it is a version of its own, added to an older model. */
+    val verifierName: String?,
+    /** From v6 on the model cannot run without its verifier. Before, the verifier only added the letter checks. */
+    val verifierRequired: Boolean,
+    val spec: JSONObject
+) {
+    /** The files without which this version cannot run. */
+    val needed: List<TilawaFile> get() = listOfNotNull(file, verifier.takeIf { verifierRequired })
     val sizeMb: Int get() = ((file.bytes + (verifier?.bytes ?: 0L)) / 1_048_576.0).toInt()
 }
 
@@ -25,7 +34,7 @@ class TilawaCatalog(private val ctx: Context) {
         private const val TAG = "TilawaCatalog"
         private const val CATALOG_URL = "https://raw.githubusercontent.com/ksa402/Quran-Tajweed-Android/main/models/models.json"
         /** What this app's engine can run (the `engine` field of a catalog entry). */
-        const val ENGINE_LEVEL = 1
+        const val ENGINE_LEVEL = 2
         const val AUTO = "auto"
 
         fun parse(text: String): List<TilawaModel> {
@@ -40,7 +49,8 @@ class TilawaCatalog(private val ctx: Context) {
                     id = e.getString("id"), name = e.getString("name"),
                     file = file(e, e.getString("modelId")),
                     verifier = v?.let { file(it, it.getString("id")) },
-                    verifierName = v?.optString("name"),
+                    verifierName = v?.takeIf { !it.optBoolean("required") }?.optString("name"),
+                    verifierRequired = v?.optBoolean("required") ?: false,
                     spec = e
                 ))
             }

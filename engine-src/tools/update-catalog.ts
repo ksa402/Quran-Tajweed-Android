@@ -19,32 +19,64 @@ const no = (why: string): never => { console.error(`${tag}: ${why}`); process.ex
 if (catalog.models.some((m: any) => m.id === id)) { console.log(`${tag} is already in the list`); process.exit(0); }
 
 const files = readdirSync(folder);
-const manifestFile = files.find((f) => /-full-.*-int8-\d+\.manifest\.json$/.test(f)) ?? no("no full int8 manifest");
-const manifest = JSON.parse(readFileSync(join(folder, manifestFile), "utf8"));
-const modelFile = manifestFile.replace(".manifest.json", ".onnx");
-const version = /-(\d+)\.onnx$/.exec(modelFile)![1];
 const sha = (f: string) => createHash("sha256").update(readFileSync(join(folder, f))).digest("hex");
-if (!files.includes(modelFile) || sha(modelFile) !== manifest.sha256) no("model file missing or its checksum differs");
-
-// The engine reads audio features and phonemes exactly this way; anything else needs a new engine.
-const base = catalog.models.find((m: any) => m.id === catalog.latest);
-for (const k of ["schema", "arch", "inventory", "tokens", "blank", "wordBoundary", "sampleRate", "frameMs", "auxFrameMs", "fbank"])
-  if (JSON.stringify(manifest[k]) !== JSON.stringify(base.manifest[k])) no(`"${k}" differs from what this engine runs`);
-
 const url = (f: string) => [
   `https://github.com/ksa402/Quran-Tajweed-Android/releases/download/tilawa-backup-${tag}/${f}`,
   `https://github.com/yazinsai/tilawa/releases/download/${tag}/${f}`,
 ];
-const entry: any = {
-  id, name: `Tilawa ${id}`, published: new Date().toISOString().slice(0, 10), engine: base.engine,
-  modelId: manifest.id, version, bytes: manifest.bytes, sha256: manifest.sha256, urls: url(modelFile), supported: base.supported,
-  manifest: Object.fromEntries(Object.keys(base.manifest).filter((k) => k in manifest).map((k) => [k, manifest[k]])),
-};
-const vf = files.filter((f) => /word-microscope-int8-\d+\.onnx$/.test(f)).sort().at(-1);
-if (vf) {
-  const [, vid, v] = /^(.*)-(\d+)\.onnx$/.exec(vf)!;
-  entry.verifier = { ...base.verifier, name: `Tilawa ${/-(v\d+)-/.exec(vid)?.[1] ?? vid}`, id: vid, version: v, bytes: readFileSync(join(folder, vf)).length, sha256: sha(vf), urls: url(vf) };
-} else if (base.verifier) entry.verifier = base.verifier;
+const common = { id, name: `Tilawa ${id}`, published: new Date().toISOString().slice(0, 10) };
+
+/** v2, v3: the release has the full model with its manifest, and maybe a newer word verifier. */
+function fullModel(manifestFile: string): { entry: any; model: string; verifier?: string } {
+  const manifest = JSON.parse(readFileSync(join(folder, manifestFile), "utf8"));
+  const model = manifestFile.replace(".manifest.json", ".onnx");
+  if (!files.includes(model) || sha(model) !== manifest.sha256) no("model file missing or its checksum differs");
+  // The engine reads audio features and phonemes exactly this way; anything else needs a new engine.
+  const base = catalog.models.find((m: any) => (m.engine ?? 1) === 1) ?? no("no version of this kind is left to compare with");
+  for (const k of ["schema", "arch", "inventory", "tokens", "blank", "wordBoundary", "sampleRate", "frameMs", "auxFrameMs", "fbank"])
+    if (JSON.stringify(manifest[k]) !== JSON.stringify(base.manifest[k])) no(`"${k}" differs from what this engine runs`);
+  const entry: any = {
+    ...common, engine: 1, modelId: manifest.id, version: /-(\d+)\.onnx$/.exec(model)![1], bytes: manifest.bytes, sha256: manifest.sha256,
+    urls: url(model), supported: base.supported,
+    manifest: Object.fromEntries(Object.keys(base.manifest).filter((k) => k in manifest).map((k) => [k, manifest[k]])),
+  };
+  const verifier = files.filter((f) => /word-microscope-int8-\d+\.onnx$/.test(f)).sort().at(-1);
+  if (verifier) {
+    const [, vid, v] = /^(.*)-(\d+)\.onnx$/.exec(verifier)!;
+    entry.verifier = { ...base.verifier, name: `Tilawa ${/-(v\d+)-/.exec(vid)?.[1] ?? vid}`, id: vid, version: v, bytes: readFileSync(join(folder, verifier)).length, sha256: sha(verifier), urls: url(verifier) };
+  } else if (base.verifier) entry.verifier = base.verifier;
+  return { entry, model, verifier };
+}
+
+/**
+ * v6 on: the release has only the ONNX files. What describes them (manifests, confirmation gate) is the engine's own
+ * model list, which the backup keeps in its copy of the source.
+ */
+function streamAndVerifier(): { entry: any; model: string; verifier?: string } {
+  const source = files.find((f) => /^tilawa-source-.*\.tar\.gz$/.test(f)) ?? no("neither a full int8 manifest nor the engine source");
+  let list: any;
+  try {
+    list = JSON.parse(execFileSync("tar", ["-xzOf", source, `src/packages/tilawa-core/src/models-${id}.json`], { cwd: folder, maxBuffer: 1 << 26 }).toString("utf8"));
+  } catch { no(`no full int8 manifest, and the engine source has no models-${id}.json`); }
+  const tier = list.tiers?.[0], v = list.verifier;
+  if (tier?.manifest?.schema !== 3 || v?.manifest?.schema !== "tilawa.v6.verifier/1" || !list.gate) no("its model list has a layout this engine does not know");
+  const model = `${tier.id}-${tier.version}.onnx`, verifier = `${v.id}-${v.version}.onnx`;
+  for (const [f, want] of [[model, tier.sha256], [verifier, v.sha256]])
+    if (!files.includes(f) || sha(f) !== want) no(`${f} is missing or its checksum differs`);
+  const about = ["checkpointFile", "checkpointSha256", "trainingManifestSha256", "augNoiseSha256", "augRirSha256", "trainingSources"];
+  const manifest = Object.fromEntries(Object.entries(tier.manifest).filter(([k]) => !about.includes(k)));
+  return {
+    entry: {
+      ...common, engine: 2, modelId: tier.id, version: tier.version, bytes: tier.bytes, sha256: tier.sha256, urls: url(model),
+      supported: tier.supported, manifest, gate: list.gate,
+      verifier: { name: `Tilawa ${id}`, required: true, id: v.id, version: v.version, bytes: v.bytes, sha256: v.sha256, urls: url(verifier), manifest: v.manifest },
+    },
+    model, verifier,
+  };
+}
+
+const manifestFile = files.find((f) => /-full-.*-int8-\d+\.manifest\.json$/.test(f));
+const { entry, model: modelFile, verifier: vf } = manifestFile ? fullModel(manifestFile) : streamAndVerifier();
 
 writeFileSync("entry.json", JSON.stringify(entry));
 try {
@@ -57,5 +89,8 @@ try {
 
 catalog.models.unshift(entry);
 catalog.latest = id;
+// It may have been skipped by an older engine.
+if (catalog.skipped) catalog.skipped = catalog.skipped.filter((x: string) => x !== id);
+if (!catalog.skipped?.length) delete catalog.skipped;
 writeFileSync(catalogPath, JSON.stringify(catalog));
 console.log(`${tag} is now the default`);
